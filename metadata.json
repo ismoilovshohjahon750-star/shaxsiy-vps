@@ -1,0 +1,6 @@
+{
+  "name": "NodeDesk",
+  "description": "Kompyuteringizni shaxsiy VPS serverga aylantiruvchi masofadan boshqarish, WireGuard VPN, AES-256 shifrlash, AI deploy va real vaqt monitoring paneli.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

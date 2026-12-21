@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: nodedesk-relay
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install --include=dev && npm run build && npm run build:server
+    startCommand: node dist-server/server.mjs
+    healthCheckPath: /api/auth/status
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_PASSCODE
+        sync: false

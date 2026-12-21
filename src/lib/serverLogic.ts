@@ -1,0 +1,277 @@
+import type { VpnPeer, VpnServerConfig } from './types';
+
+export function validateSlug(slug: string): boolean {
+  if (typeof slug !== 'string') return false;
+  return /^[a-z0-9][a-z0-9-]{1,47}$/.test(slug.trim());
+}
+
+export function sanitizeSlug(input: string): string {
+  return input
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+}
+
+const ALLOWED_EXTENSIONS = new Set([
+  '.html',
+  '.htm',
+  '.css',
+  '.js',
+  '.mjs',
+  '.json',
+  '.svg',
+  '.txt',
+  '.md',
+  '.xml',
+  '.csv',
+]);
+
+export function validateRelativeAssetPath(filePath: string): boolean {
+  if (typeof filePath !== 'string') return false;
+  const trimmed = filePath.trim();
+  if (!trimmed || trimmed.length > 160) return false;
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\')) return false;
+  if (trimmed.includes('..') || trimmed.includes('\0') || trimmed.includes(':')) {
+    return false;
+  }
+  const normalized = trimmed.replace(/\\/g, '/');
+  if (!/^[a-zA-Z0-9._/-]+$/.test(normalized)) return false;
+  const parts = normalized.split('/');
+  if (parts.some((part) => !part || part === '.' || part === '..')) return false;
+  const dotIdx = normalized.lastIndexOf('.');
+  if (dotIdx === -1) return false;
+  const ext = normalized.slice(dotIdx).toLowerCase();
+  return ALLOWED_EXTENSIONS.has(ext);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const value = bytes / Math.pow(1024, idx);
+  return `${value >= 100 ? value.toFixed(0) : value >= 10 ? value.toFixed(1) : value.toFixed(2)} ${units[idx]}`;
+}
+
+export function formatUptime(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const days = Math.floor(safe / 86400);
+  const hours = Math.floor((safe % 86400) / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  if (days > 0) return `${days} kun ${hours} soat ${minutes} daq`;
+  if (hours > 0) return `${hours} soat ${minutes} daq`;
+  return `${minutes} daq ${safe % 60} son`;
+}
+
+export function evaluateAlertLevel(
+  cpuPercent: number,
+  memoryPercent: number,
+  diskPercent: number,
+): 'normal' | 'warning' | 'critical' {
+  const peak = Math.max(cpuPercent, memoryPercent, diskPercent);
+  if (peak >= 90) return 'critical';
+  if (peak >= 75) return 'warning';
+  return 'normal';
+}
+
+export function calculateNetworkRateKbps(
+  prevBytes: number,
+  nextBytes: number,
+  elapsedMs: number,
+): number {
+  if (elapsedMs <= 0 || nextBytes < prevBytes) return 0;
+  const deltaBits = (nextBytes - prevBytes) * 8;
+  return Number((deltaBits / (elapsedMs / 1000) / 1000).toFixed(1));
+}
+
+export function formatWireGuardClientConfig(
+  peer: Pick<VpnPeer, 'name' | 'assignedIp' | 'presharedKey' | 'allowedIps'>,
+  server: Pick<VpnServerConfig, 'endpoint' | 'listenPort' | 'dns' | 'publicKey' | 'mtu'>,
+  clientPrivateKeyPlaceholder = '<SIZNING_MAXFIY_KALITINGIZ>',
+): string {
+  return [
+    `# NodeDesk WireGuard VPN konfiguratsiyasi — ${peer.name}`,
+    `[Interface]`,
+    `PrivateKey = ${clientPrivateKeyPlaceholder}`,
+    `Address = ${peer.assignedIp}/32`,
+    `DNS = ${server.dns}`,
+    `MTU = ${server.mtu}`,
+    ``,
+    `[Peer]`,
+    `PublicKey = ${server.publicKey}`,
+    `PresharedKey = ${peer.presharedKey}`,
+    `AllowedIPs = ${peer.allowedIps}`,
+    `Endpoint = ${server.endpoint}:${server.listenPort}`,
+    `PersistentKeepalive = 25`,
+  ].join('\n');
+}
+
+export function generateAiDeployPrompt(
+  baseUrl: string,
+  tokenPlaceholder: string,
+  slugHint = 'mening-saytim',
+): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  return [
+    `Quyidagi shaxsiy VPS serverimga (NodeDesk) statik veb-saytni deploy qil.`,
+    ``,
+    `Server manzili: ${cleanBase}`,
+    `Deploy endpoint: POST ${cleanBase}/api/deploy`,
+    `Avtorizatsiya header: Authorization: Bearer ${tokenPlaceholder}`,
+    `Content-Type: application/json`,
+    ``,
+    `JSON tana formati:`,
+    `{`,
+    `  "slug": "${slugHint}",`,
+    `  "title": "Sayt nomi",`,
+    `  "description": "Qisqa tavsif",`,
+    `  "files": [`,
+    `    { "path": "index.html", "content": "<!doctype html>..." },`,
+    `    { "path": "style.css", "content": "body { margin: 0; }" },`,
+    `    { "path": "app.js", "content": "console.log('tayyor');" }`,
+    `  ]`,
+    `}`,
+    ``,
+    `Qoidalar:`,
+    `- "slug" faqat kichik lotin harflar, raqam va chiziqchadan iborat bo'lsin.`,
+    `- Faqat ruxsat etilgan fayllar (.html, .css, .js, .json, .svg, .txt, .md) yuborilsin.`,
+    `- Javobda qaytgan "url" manzilini menga taqdim et.`,
+  ].join('\n');
+}
+
+export function getSafeCommandCatalog(): Array<{ command: string; description: string }> {
+  return [
+    { command: 'help', description: 'Mavjud xavfsiz server buyruqlari ro‘yxatini ko‘rsatish' },
+    { command: 'status', description: 'Server holati, CPU, RAM va disk qisqa xulosasi' },
+    { command: 'uptime', description: 'Server ishlab turgan vaqt (uptime)' },
+    { command: 'cpu', description: 'Protsessor modeli, yadrolar va yuklanma' },
+    { command: 'mem', description: 'Operativ xotira (RAM) sarfi' },
+    { command: 'disk', description: 'Disk hajmi va bo‘sh joy' },
+    { command: 'net', description: 'Tarmoq interfeyslari va IP manzillar' },
+    { command: 'vpn', description: 'Faol WireGuard VPN foydalanuvchilari' },
+    { command: 'services', description: 'Server xizmatlari va portlar holati' },
+    { command: 'sites', description: 'AI Deploy orqali joylangan saytlar' },
+    { command: 'date', description: 'Serverning joriy vaqti' },
+    { command: 'uname', description: 'Operatsion tizim va arxitektura' },
+    { command: 'whoami', description: 'Joriy boshqaruv sessiyasi' },
+    { command: 'clear', description: 'Konsol oynasini tozalash' },
+  ];
+}
+
+export function validateDomainName(domain: string): boolean {
+  if (typeof domain !== 'string') return false;
+  const trimmed = domain.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 180) return false;
+  if (!trimmed.includes('.')) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(trimmed)) return false;
+  const labels = trimmed.split('.');
+  if (labels.length < 2) return false;
+  const tld = labels[labels.length - 1];
+  if (!/^[a-z]{2,24}$/.test(tld)) return false;
+  return labels.every(
+    (label) =>
+      label.length >= 1 &&
+      label.length <= 63 &&
+      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+  );
+}
+
+export function classifyIpv4(ip: string): 'public' | 'private' | 'cgnat' | 'loopback' | 'invalid' {
+  if (typeof ip !== 'string') return 'invalid';
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return 'invalid';
+  const octets = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  if (octets.some((n) => n < 0 || n > 255)) return 'invalid';
+  const [a, b] = octets;
+  if (a === 127) return 'loopback';
+  if (a === 10) return 'private';
+  if (a === 172 && b >= 16 && b <= 31) return 'private';
+  if (a === 192 && b === 168) return 'private';
+  if (a === 169 && b === 254) return 'private';
+  if (a === 100 && b >= 64 && b <= 127) return 'cgnat';
+  if (a === 0 || a >= 224) return 'invalid';
+  return 'public';
+}
+
+export function buildCaddyfile(domain: string, upstreamPort = 4080): string {
+  const safeDomain = validateDomainName(domain)
+    ? domain.trim().toLowerCase()
+    : 'server.sizning-domen.uz';
+  const safePort = Number.isInteger(upstreamPort) && upstreamPort > 0 && upstreamPort < 65536
+    ? upstreamPort
+    : 4080;
+
+  return `# NodeDesk — Haqiqiy VPS Reverse Proxy va Avtomatik Let's Encrypt SSL (Tunnelsiz)
+# DNS A yozuvini shu kompyuterning tashqi Public IP manziliga yo'naltiring:
+#   ${safeDomain}  ->  A  ->  <SIZNING_PUBLIC_IP>
+# Router port forwarding:
+#   80/TCP  -> <PC_LAN_IP>:80  (Let's Encrypt SSL tekshiruvi va HTTPS yo'naltirish)
+#   443/TCP -> <PC_LAN_IP>:443 (Shifrlangan HTTPS trafik)
+
+${safeDomain} {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    reverse_proxy 127.0.0.1:${safePort} {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
+`;
+}
+
+export function buildNginxConfig(domain: string, upstreamPort = 4080): string {
+  const safeDomain = validateDomainName(domain)
+    ? domain.trim().toLowerCase()
+    : 'server.sizning-domen.uz';
+  const safePort = Number.isInteger(upstreamPort) && upstreamPort > 0 && upstreamPort < 65536
+    ? upstreamPort
+    : 4080;
+
+  return `# NodeDesk — Nginx + Certbot (Let's Encrypt) HTTPS konfiguratsiyasi (Tunnelsiz)
+# Certbot buyrug'i: certbot --nginx -d ${safeDomain}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${safeDomain};
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name ${safeDomain};
+
+    ssl_certificate     /etc/letsencrypt/live/${safeDomain}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${safeDomain}/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    client_max_body_size 10m;
+
+    location / {
+        proxy_pass http://127.0.0.1:${safePort};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+`;
+}
