@@ -26,15 +26,21 @@ import {
   formatBytes,
   formatUptime,
   getSafeCommandCatalog,
+  validateAppRuntime,
   validateDomainName,
+  validateEnvKey,
+  validateRelativeAppPath,
   validateRelativeAssetPath,
   validateSlug,
 } from './src/lib/serverLogic.ts';
 import type {
+  AppRuntime,
+  AppRunState,
   AuditEntry,
   DeployedSite,
   DeployTokenMeta,
   FirewallRule,
+  ManagedAppMeta,
   RelayAgentStatus,
   RelayJobMeta,
   ServerService,
@@ -47,10 +53,12 @@ import type {
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const SITES_DIR = path.join(DATA_DIR, 'sites');
+const APPS_DIR = path.join(DATA_DIR, 'apps');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const AUTH_FILE = path.join(DATA_DIR, 'auth.json');
 
 fs.mkdirSync(SITES_DIR, { recursive: true });
+fs.mkdirSync(APPS_DIR, { recursive: true });
 
 // Session signing secret lives only in memory unless explicitly provided via env
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
@@ -62,6 +70,42 @@ interface StoredToken extends DeployTokenMeta {
 interface StoredRelayJob extends RelayJobMeta {
   description: string;
   files: Array<{ path: string; content: string }>;
+  runtime?: AppRuntime;
+  entry?: string;
+  env?: Record<string, string>;
+  action?: 'start' | 'stop' | 'restart';
+  autoStart?: boolean;
+}
+
+interface StoredManagedApp extends ManagedAppMeta {
+  env: Record<string, string>;
+}
+
+const BLOCKED_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'COMSPEC',
+  'SYSTEMROOT',
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'PYTHONPATH',
+  'PYTHONHOME',
+  'PYTHONSTARTUP',
+  'SSL_CERT_FILE',
+  'PORT',
+]);
+
+function toPublicApp(app: StoredManagedApp): ManagedAppMeta {
+  const { env: _env, ...meta } = app;
+  return {
+    ...meta,
+    envKeys: Object.keys(app.env || {}),
+  };
 }
 
 interface ServerState {
@@ -72,6 +116,7 @@ interface ServerState {
   services: ServerService[];
   tokens: StoredToken[];
   sites: DeployedSite[];
+  apps?: StoredManagedApp[];
   auditLog: AuditEntry[];
   relayAgent?: Omit<RelayAgentStatus, 'online'> | null;
   relayJobs?: StoredRelayJob[];
@@ -247,6 +292,7 @@ function createInitialState(): ServerState {
 
 let state: ServerState = readJson<ServerState | null>(STATE_FILE, null) ?? createInitialState();
 if (!Array.isArray(state.relayJobs)) state.relayJobs = [];
+if (!Array.isArray(state.apps)) state.apps = [];
 if (state.relayAgent === undefined) state.relayAgent = null;
 if (state.primarySiteSlug === undefined) state.primarySiteSlug = null;
 if (!fs.existsSync(STATE_FILE)) {
@@ -1083,6 +1129,235 @@ async function start() {
     res.json({ ok: true });
   });
 
+  // ---- Backend Web Apps & Node.js / Python Bots (Relay Queue — Never Executed on Cloud Host) ----
+  app.get('/api/apps', requireAdmin, (_req, res) => {
+    const list = (state.apps ?? []).map(toPublicApp);
+    res.json({ apps: list });
+  });
+
+  app.post('/api/apps', (req, res) => {
+    const actor = getRelayActor(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi (Admin yoki nd_live_ AI tokeni).' });
+      return;
+    }
+
+    const slug = String(req.body?.slug || '').trim().toLowerCase();
+    const title = String(req.body?.title || slug).trim().slice(0, 80);
+    const description = String(req.body?.description || '').trim().slice(0, 200);
+    const runtimeRaw = String(req.body?.runtime || '').trim();
+    const entry = String(req.body?.entry || '').trim().replace(/\\/g, '/');
+    const autoStart = req.body?.autoStart !== false;
+    const keepExistingEnv = req.body?.keepExistingEnv === true;
+    const files = req.body?.files;
+
+    if (!validateSlug(slug) || slug === 'nodedesk-monitor') {
+      res.status(400).json({ error: 'slug faqat kichik lotin harflar, raqam va chiziqchadan iborat bo‘lsin (2–48 belgi).' });
+      return;
+    }
+    if (!validateAppRuntime(runtimeRaw)) {
+      res.status(400).json({ error: 'runtime faqat node-web, node-bot, python-web yoki python-bot bo‘lishi kerak.' });
+      return;
+    }
+    if (!validateRelativeAppPath(entry)) {
+      res.status(400).json({ error: 'entry fayl yo‘li noto‘g‘ri.' });
+      return;
+    }
+    if (!Array.isArray(files) || files.length === 0 || files.length > 40) {
+      res.status(400).json({ error: '1 tadan 40 tagacha fayl yuborilishi kerak.' });
+      return;
+    }
+
+    const appDir = resolveSafeChildPath(APPS_DIR, slug);
+    if (!appDir) {
+      res.status(400).json({ error: 'Noto‘g‘ri ilova katalogi.' });
+      return;
+    }
+
+    const sanitizedFiles: Array<{ relPath: string; content: string; bytes: number }> = [];
+    let totalBytes = 0;
+    for (const item of files) {
+      const relPath = String(item?.path || '').trim().replace(/\\/g, '/');
+      const content = String(item?.content ?? '');
+      if (!validateRelativeAppPath(relPath)) {
+        res.status(400).json({ error: `Ruxsat etilmagan fayl nomi yoki turi: ${relPath}` });
+        return;
+      }
+      const bytes = Buffer.byteLength(content, 'utf8');
+      totalBytes += bytes;
+      if (totalBytes > 4 * 1024 * 1024) {
+        res.status(400).json({ error: 'Ilova umumiy hajmi 4 MB dan oshmasligi kerak.' });
+        return;
+      }
+      sanitizedFiles.push({ relPath, content, bytes });
+    }
+
+    if (!sanitizedFiles.some((f) => f.relPath === entry || f.relPath.toLowerCase() === entry.toLowerCase())) {
+      res.status(400).json({ error: `entry fayli (${entry}) files ro‘yxatida bo‘lishi shart.` });
+      return;
+    }
+
+    const existing = (state.apps ?? []).find((a) => a.slug === slug);
+    const nextEnv: Record<string, string> = keepExistingEnv && existing ? { ...existing.env } : {};
+    const rawEnv = req.body?.env;
+    if (rawEnv && typeof rawEnv === 'object' && !Array.isArray(rawEnv)) {
+      const entries = Object.entries(rawEnv as Record<string, unknown>);
+      if (entries.length > 30) {
+        res.status(400).json({ error: 'Maksimal 30 ta muhit o‘zgaruvchisi (env) ruxsat etiladi.' });
+        return;
+      }
+      for (const [k, v] of entries) {
+        const key = String(k).trim();
+        if (!validateEnvKey(key)) {
+          res.status(400).json({ error: `Noto‘g‘ri env kalit nomi: ${key}` });
+          return;
+        }
+        if (BLOCKED_ENV_KEYS.has(key)) {
+          res.status(400).json({ error: `Xavfsizlik sababli bu env kalitga ruxsat yo‘q: ${key}` });
+          return;
+        }
+        const val = String(v ?? '');
+        if (val.length > 2000) {
+          res.status(400).json({ error: `${key} qiymati 2000 belgidan oshmasligi kerak.` });
+          return;
+        }
+        nextEnv[key] = val;
+      }
+    }
+
+    // Store validated files inside .data/apps/<slug>/ — NEVER execute untrusted code on the cloud relay
+    fs.rmSync(appDir, { recursive: true, force: true });
+    fs.mkdirSync(appDir, { recursive: true });
+    for (const file of sanitizedFiles) {
+      const target = resolveSafeChildPath(appDir, file.relPath);
+      if (!target) {
+        res.status(400).json({ error: 'Xavfsiz bo‘lmagan fayl yo‘li.' });
+        return;
+      }
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, file.content, 'utf8');
+    }
+
+    const now = new Date().toISOString();
+    const isWeb = runtimeRaw.endsWith('web');
+    const storedApp: StoredManagedApp = {
+      id: existing?.id || crypto.randomUUID(),
+      slug,
+      title: title || slug,
+      description,
+      runtime: runtimeRaw,
+      entry,
+      port: existing?.port ?? null,
+      url: isWeb ? `/apps/${slug}/` : null,
+      filesCount: sanitizedFiles.length,
+      totalBytes,
+      files: sanitizedFiles.map((f) => f.relPath),
+      envKeys: Object.keys(nextEnv),
+      env: nextEnv,
+      autoStart,
+      status: 'queued',
+      lastError: null,
+      deployedBy: actor,
+      deployedAt: now,
+      updatedAt: now,
+      logs: existing?.logs ?? [],
+      restarts: existing?.restarts ?? 0,
+    };
+
+    if (!Array.isArray(state.apps)) state.apps = [];
+    const existingIdx = state.apps.findIndex((a) => a.slug === slug);
+    if (existingIdx >= 0) {
+      state.apps[existingIdx] = storedApp;
+    } else {
+      state.apps.unshift(storedApp);
+    }
+
+    const relayJob = enqueueRelayJob({
+      type: 'app-deploy',
+      slug,
+      title: title || slug,
+      description,
+      runtime: runtimeRaw,
+      entry,
+      autoStart,
+      env: nextEnv,
+      filesCount: sanitizedFiles.length,
+      files: sanitizedFiles.map((f) => ({ path: f.relPath, content: f.content })),
+    });
+
+    addAudit(actor, `${runtimeRaw} ilova deploy navbatiga qo‘yildi`, slug);
+    res.status(201).json({
+      ok: true,
+      app: toPublicApp(storedApp),
+      relayJobId: relayJob.id,
+      note: 'Ilova xavfsiz navbatga qo‘yildi va ulangan Windows PC agentda ishga tushiriladi.',
+    });
+  });
+
+  app.post('/api/apps/:slug/control', requireAdmin, (req, res) => {
+    const slug = String(req.params.slug || '').trim().toLowerCase();
+    const actionRaw = String(req.body?.action || '').trim().toLowerCase();
+    if (!validateSlug(slug)) {
+      res.status(400).json({ error: 'Noto‘g‘ri slug.' });
+      return;
+    }
+    if (actionRaw !== 'start' && actionRaw !== 'stop' && actionRaw !== 'restart') {
+      res.status(400).json({ error: 'action faqat start, stop yoki restart bo‘lishi kerak.' });
+      return;
+    }
+    const targetApp = (state.apps ?? []).find((a) => a.slug === slug);
+    if (!targetApp) {
+      res.status(404).json({ error: 'Ilova yoki bot topilmadi.' });
+      return;
+    }
+
+    targetApp.status = 'queued';
+    targetApp.updatedAt = new Date().toISOString();
+    const relayJob = enqueueRelayJob({
+      type: 'app-control',
+      slug,
+      title: targetApp.title,
+      description: `${actionRaw} buyrug‘i`,
+      runtime: targetApp.runtime,
+      entry: targetApp.entry,
+      action: actionRaw,
+      filesCount: 0,
+      files: [],
+    });
+    addAudit('Administrator', `Ilova boshqaruvi: ${actionRaw}`, slug);
+    res.json({ ok: true, app: toPublicApp(targetApp), relayJobId: relayJob.id });
+  });
+
+  app.delete('/api/apps/:slug', requireAdmin, (req, res) => {
+    const slug = String(req.params.slug || '').trim().toLowerCase();
+    if (!validateSlug(slug)) {
+      res.status(400).json({ error: 'Noto‘g‘ri slug.' });
+      return;
+    }
+    const list = state.apps ?? [];
+    const idx = list.findIndex((a) => a.slug === slug);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Ilova yoki bot topilmadi.' });
+      return;
+    }
+    const appDir = resolveSafeChildPath(APPS_DIR, slug);
+    if (appDir) {
+      fs.rmSync(appDir, { recursive: true, force: true });
+    }
+    list.splice(idx, 1);
+    enqueueRelayJob({
+      type: 'app-delete',
+      slug,
+      title: slug,
+      description: '',
+      filesCount: 0,
+      files: [],
+    });
+    persistState();
+    addAudit('Administrator', 'Backend ilova / bot o‘chirildi', slug);
+    res.json({ ok: true });
+  });
+
   // ---- Monitor Relay Bridge (Outbound Pull from PC Agent — No Port Forwarding Needed) ----
   app.get('/api/relay/status', requireAdmin, (_req, res) => {
     const rawAgent = state.relayAgent ?? null;
@@ -1162,6 +1437,37 @@ async function start() {
     });
     if (relayHistory.length > 24) relayHistory.shift();
 
+    // Ingest live managed apps/bots status & rolling logs reported by the Windows PC agent
+    const rawAppsStatus = Array.isArray(req.body?.appsStatus) ? req.body.appsStatus : [];
+    if (rawAppsStatus.length > 0 && Array.isArray(state.apps)) {
+      const validStatuses = new Set<AppRunState>(['running', 'stopped', 'error', 'queued', 'synced']);
+      const nowIso = new Date().toISOString();
+      for (const report of rawAppsStatus.slice(0, 50)) {
+        const slug = String(report?.slug || '').trim().toLowerCase();
+        if (!slug) continue;
+        const matched = state.apps.find((a) => a.slug === slug);
+        if (!matched) continue;
+        const reportedStatus = String(report?.status || '').trim() as AppRunState;
+        if (validStatuses.has(reportedStatus)) {
+          matched.status = reportedStatus;
+        }
+        const rawPort = Number(report?.port);
+        if (Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535) {
+          matched.port = rawPort;
+        } else if (report?.port === null) {
+          matched.port = null;
+        }
+        if (Number.isFinite(Number(report?.restarts)) && Number(report?.restarts) >= 0) {
+          matched.restarts = Math.floor(Number(report.restarts));
+        }
+        matched.lastError = report?.lastError ? String(report.lastError).slice(0, 240) : null;
+        if (Array.isArray(report?.logs)) {
+          matched.logs = report.logs.slice(-120).map((line: unknown) => String(line ?? '').slice(0, 400));
+        }
+        matched.updatedAt = nowIso;
+      }
+    }
+
     persistState();
     res.json({ ok: true, serverTime: state.relayAgent.lastSeenAt });
   });
@@ -1198,6 +1504,11 @@ async function start() {
         title: j.title,
         description: j.description,
         files: j.files,
+        runtime: j.runtime,
+        entry: j.entry,
+        env: j.env,
+        action: j.action,
+        autoStart: j.autoStart,
       })),
     });
   });
@@ -1225,11 +1536,24 @@ async function start() {
     job.error = status === 'failed' ? errorMsg || 'PC da sinxronizatsiya xatosi' : null;
     if (status === 'synced') {
       job.files = [];
+      job.env = {};
+    }
+    if (job.type === 'app-deploy' || job.type === 'app-control') {
+      const matchedApp = (state.apps ?? []).find((a) => a.slug === job.slug);
+      if (matchedApp) {
+        if (status === 'failed') {
+          matchedApp.status = 'error';
+          matchedApp.lastError = job.error;
+        } else if (matchedApp.status === 'queued') {
+          matchedApp.status = 'synced';
+        }
+        matchedApp.updatedAt = new Date().toISOString();
+      }
     }
     persistState();
     addAudit(
       actor,
-      status === 'synced' ? 'Sayt PC agent bilan sinxronlandi' : 'PC sinxronizatsiya xatosi',
+      status === 'synced' ? 'PC agent bilan sinxronlandi' : 'PC sinxronizatsiya xatosi',
       job.slug,
       status === 'synced' ? 'ok' : 'error',
     );

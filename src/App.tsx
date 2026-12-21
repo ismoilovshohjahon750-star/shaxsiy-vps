@@ -8,11 +8,13 @@ import {
   Moon,
   RefreshCw,
   Rocket,
+  Server,
   Shield,
   Sun,
   TerminalSquare,
   X,
 } from 'lucide-react';
+import { AppsView } from './components/AppsView';
 import { AuthGate } from './components/AuthGate';
 import { BundleView } from './components/BundleView';
 import { CryptoView } from './components/CryptoView';
@@ -28,6 +30,7 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof Activity }>
   { id: 'vpn', label: 'VPN va Tarmoq', icon: Shield },
   { id: 'crypto', label: 'Shifrlash', icon: Lock },
   { id: 'deploy', label: 'AI Deploy', icon: Rocket },
+  { id: 'apps', label: 'Backend va Botlar', icon: Server },
   { id: 'remote', label: 'Masofaviy boshqaruv', icon: TerminalSquare },
   { id: 'bundle', label: 'PC .exe Yuklash', icon: Download },
 ];
@@ -273,6 +276,7 @@ export default function App() {
           {activeSection === 'deploy' && (
             <DeployView token={token} onNotify={showToast} onNavigate={setActiveSection} />
           )}
+          {activeSection === 'apps' && <AppsView token={token} onNotify={showToast} />}
           {activeSection === 'remote' && <RemoteView token={token} onNotify={showToast} />}
           {activeSection === 'bundle' && <BundleView token={token} onNotify={showToast} />}
         </main>

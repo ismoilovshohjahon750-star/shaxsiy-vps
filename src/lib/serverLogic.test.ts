@@ -9,9 +9,14 @@ import {
   formatBytes,
   formatUptime,
   formatWireGuardClientConfig,
+  generateAiAppDeployPrompt,
   generateAiDeployPrompt,
+  parseEnvText,
   sanitizeSlug,
+  validateAppRuntime,
   validateDomainName,
+  validateEnvKey,
+  validateRelativeAppPath,
   validateRelativeAssetPath,
   validateSlug,
 } from './serverLogic';
@@ -124,4 +129,44 @@ test('buildCaddyfile and buildNginxConfig sanitize invalid domains and proxy to 
   assert.ok(nginx.includes('server_name vps.example.uz;'));
   assert.ok(nginx.includes('proxy_pass http://127.0.0.1:4080;'));
   assert.ok(nginx.includes('/etc/letsencrypt/live/vps.example.uz/fullchain.pem'));
+});
+
+test('validateAppRuntime and validateRelativeAppPath allow Node.js/Python backends and bots safely', () => {
+  assert.equal(validateAppRuntime('node-web'), true);
+  assert.equal(validateAppRuntime('node-bot'), true);
+  assert.equal(validateAppRuntime('python-web'), true);
+  assert.equal(validateAppRuntime('python-bot'), true);
+  assert.equal(validateAppRuntime('bash-exec'), false);
+
+  assert.equal(validateRelativeAppPath('index.js'), true);
+  assert.equal(validateRelativeAppPath('bot.py'), true);
+  assert.equal(validateRelativeAppPath('src/routes/api.mjs'), true);
+  assert.equal(validateRelativeAppPath('requirements.txt'), true);
+  assert.equal(validateRelativeAppPath('package.json'), true);
+  assert.equal(validateRelativeAppPath('.env.example'), true);
+  assert.equal(validateRelativeAppPath('../escape.py'), false);
+  assert.equal(validateRelativeAppPath('/etc/passwd'), false);
+  assert.equal(validateRelativeAppPath('malware.exe'), false);
+});
+
+test('parseEnvText and validateEnvKey parse safe KEY=VALUE pairs', () => {
+  assert.equal(validateEnvKey('BOT_TOKEN'), true);
+  assert.equal(validateEnvKey('API_KEY_2'), true);
+  assert.equal(validateEnvKey('lowercase'), false);
+  assert.equal(validateEnvKey('BAD KEY'), false);
+
+  const parsed = parseEnvText('# Comment\nBOT_TOKEN="123:abc"\nAPI_MODE=prod\nbad=skip\nEMPTY=\n');
+  assert.deepEqual(parsed, {
+    BOT_TOKEN: '123:abc',
+    API_MODE: 'prod',
+    EMPTY: '',
+  });
+});
+
+test('generateAiAppDeployPrompt targets /api/apps with chosen runtime', () => {
+  const prompt = generateAiAppDeployPrompt('https://vps.cloudbot.uz/', 'nd_live_xyz', 'python-bot', 'my-bot');
+  assert.ok(prompt.includes('POST https://vps.cloudbot.uz/api/apps'));
+  assert.ok(prompt.includes('"runtime": "python-bot"'));
+  assert.ok(prompt.includes('"entry": "bot.py"'));
+  assert.ok(prompt.includes('Authorization: Bearer nd_live_xyz'));
 });

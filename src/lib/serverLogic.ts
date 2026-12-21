@@ -275,3 +275,132 @@ server {
 }
 `;
 }
+
+const VALID_APP_RUNTIMES = new Set(['node-web', 'node-bot', 'python-web', 'python-bot']);
+
+export function validateAppRuntime(
+  runtime: string,
+): runtime is 'node-web' | 'node-bot' | 'python-web' | 'python-bot' {
+  return typeof runtime === 'string' && VALID_APP_RUNTIMES.has(runtime.trim());
+}
+
+const ALLOWED_APP_EXTENSIONS = new Set([
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.json',
+  '.py',
+  '.txt',
+  '.md',
+  '.html',
+  '.htm',
+  '.css',
+  '.svg',
+  '.xml',
+  '.csv',
+  '.yml',
+  '.yaml',
+  '.toml',
+  '.sql',
+  '.example',
+]);
+
+export function validateRelativeAppPath(filePath: string): boolean {
+  if (typeof filePath !== 'string') return false;
+  const trimmed = filePath.trim();
+  if (!trimmed || trimmed.length > 160) return false;
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\')) return false;
+  if (trimmed.includes('..') || trimmed.includes('\0') || trimmed.includes(':')) {
+    return false;
+  }
+  const normalized = trimmed.replace(/\\/g, '/');
+  if (!/^[a-zA-Z0-9._/-]+$/.test(normalized)) return false;
+  const parts = normalized.split('/');
+  if (parts.some((part) => !part || part === '.' || part === '..')) return false;
+  const baseName = parts[parts.length - 1];
+  if (baseName.toLowerCase() === 'dockerfile' || baseName.toLowerCase() === '.env.example') {
+    return true;
+  }
+  const dotIdx = baseName.lastIndexOf('.');
+  if (dotIdx === -1) return false;
+  const ext = baseName.slice(dotIdx).toLowerCase();
+  return ALLOWED_APP_EXTENSIONS.has(ext);
+}
+
+export function validateEnvKey(key: string): boolean {
+  return typeof key === 'string' && /^[A-Z_][A-Z0-9_]{0,63}$/.test(key.trim());
+}
+
+export function parseEnvText(text: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (typeof text !== 'string') return result;
+  const lines = text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = line.slice(0, eqIdx).trim();
+    if (!validateEnvKey(key)) continue;
+    let value = line.slice(eqIdx + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (value.length <= 2000) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+export function generateAiAppDeployPrompt(
+  baseUrl: string,
+  tokenPlaceholder: string,
+  runtime: 'node-web' | 'node-bot' | 'python-web' | 'python-bot' = 'python-bot',
+  slugHint = 'mening-botim',
+): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const isPython = runtime.startsWith('python');
+  const isWeb = runtime.endsWith('web');
+  const entry = isPython ? (isWeb ? 'app.py' : 'bot.py') : (isWeb ? 'index.js' : 'bot.js');
+  const sampleFile = isPython
+    ? isWeb
+      ? 'import os\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n...'
+      : 'import os, urllib.request, json, time\nTOKEN = os.environ["BOT_TOKEN"]\n...'
+    : isWeb
+      ? "import http from 'node:http';\nconst port = Number(process.env.PORT || 4200);\n..."
+      : 'const token = process.env.BOT_TOKEN;\n// Telegram Bot API polling...';
+
+  return [
+    `Quyidagi shaxsiy VPS serverimga (NodeDesk) ${runtime} ilovasini/botini deploy qil.`,
+    ``,
+    `Server manzili: ${cleanBase}`,
+    `Deploy endpoint: POST ${cleanBase}/api/apps`,
+    `Avtorizatsiya header: Authorization: Bearer ${tokenPlaceholder}`,
+    `Content-Type: application/json`,
+    ``,
+    `JSON tana formati:`,
+    `{`,
+    `  "slug": "${slugHint}",`,
+    `  "title": "${isWeb ? 'Backend Saytim' : 'Telegram Botim'}",`,
+    `  "description": "Qisqa tavsif",`,
+    `  "runtime": "${runtime}",`,
+    `  "entry": "${entry}",`,
+    `  "autoStart": true,`,
+    `  "env": {${isWeb ? '' : '\n    "BOT_TOKEN": "<SIZNING_BOT_TOKEN>"\n  '}},`,
+    `  "files": [`,
+    `    { "path": "${entry}", "content": ${JSON.stringify(sampleFile)} }${isPython ? ',\n    { "path": "requirements.txt", "content": "" }' : ',\n    { "path": "package.json", "content": "{\\"type\\":\\"module\\"}" }'}`,
+    `  ]`,
+    `}`,
+    ``,
+    `Qoidalar:`,
+    `- "runtime" qiymati: "node-web", "node-bot", "python-web" yoki "python-bot".`,
+    `- "entry" fayli "files" ichida bo'lishi shart.`,
+    `- Web ilovalar process.env.PORT / os.environ["PORT"] portida va 127.0.0.1 hostida tinglasin.`,
+    `- Server avtomatik Windows PC agentga sinxronlaydi va fonda ishga tushiradi.`,
+  ].join('\n');
+}

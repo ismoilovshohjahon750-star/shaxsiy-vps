@@ -317,6 +317,8 @@ const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const http = require('http');
+const { spawn, spawnSync } = require('child_process');
 const dns = require('dns').promises;
 
 const app = express();
@@ -324,12 +326,14 @@ const PORT = Number(process.env.PORT || 4080);
 const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = path.join(os.homedir(), '.nodedesk');
 const SITES_DIR = path.join(DATA_DIR, 'sites');
+const APPS_DIR = path.join(DATA_DIR, 'apps');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const AUTH_FILE = path.join(DATA_DIR, 'auth.json');
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 fs.mkdirSync(SITES_DIR, { recursive: true });
+fs.mkdirSync(APPS_DIR, { recursive: true });
 app.use(express.json({ limit: '6mb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -468,10 +472,12 @@ const defaultState = {
       files: ['index.html'],
     },
   ],
+  apps: [],
   auditLog: [{ id: crypto.randomUUID(), timestamp: new Date().toISOString(), actor: 'Tizim', action: 'NodeDesk PC Server va Monitoring ishga tushdi', target: os.hostname(), result: 'ok' }],
 };
 
 let state = readJson(STATE_FILE, null) || defaultState;
+if (!Array.isArray(state.apps)) state.apps = [];
 if (!state.sites.some((s) => s.slug === 'nodedesk-monitor')) {
   state.sites.unshift(defaultState.sites[0]);
 }
@@ -831,6 +837,393 @@ app.use('/sites', (_req, res, next) => {
   next();
 }, express.static(SITES_DIR));
 
+// ---- Local Backend Web Apps & Node.js / Python Bots Runner (shell: false) ----
+const VALID_APP_RUNTIMES = new Set(['node-web', 'node-bot', 'python-web', 'python-bot']);
+const ALLOWED_APP_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.json', '.py', '.txt', '.md', '.html', '.htm', '.css', '.svg', '.xml', '.csv', '.yml', '.yaml', '.toml', '.sql', '.example']);
+const BLOCKED_ENV_KEYS = new Set(['PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'COMSPEC', 'SYSTEMROOT', 'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'SSL_CERT_FILE', 'PORT']);
+
+const appProcs = new Map();
+const appLogs = new Map();
+
+function pushAppLog(slug, streamName, chunk) {
+  const list = appLogs.get(slug) || [];
+  const text = String(chunk || '').replace(/\\r/g, '');
+  for (const line of text.split('\\n')) {
+    if (!line.trim()) continue;
+    const stamp = new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    list.push('[' + stamp + ' ' + streamName + '] ' + line.slice(0, 360));
+  }
+  while (list.length > 120) list.shift();
+  appLogs.set(slug, list);
+}
+
+function isSafeAppRelPath(relPath) {
+  const t = String(relPath || '').trim().replace(/\\\\/g, '/');
+  if (!t || t.length > 160 || t.startsWith('/') || t.includes('..') || t.includes('\\0') || t.includes(':')) return false;
+  if (!/^[a-zA-Z0-9._/-]+$/.test(t)) return false;
+  const parts = t.split('/');
+  if (parts.some((p) => !p || p === '.' || p === '..')) return false;
+  const base = parts[parts.length - 1];
+  if (base.toLowerCase() === 'dockerfile' || base.toLowerCase() === '.env.example') return true;
+  const ext = path.extname(base).toLowerCase();
+  return ALLOWED_APP_EXT.has(ext);
+}
+
+function toPublicApp(rec) {
+  const { env: _e, ...meta } = rec;
+  return {
+    ...meta,
+    envKeys: Object.keys(rec.env || {}),
+    logs: (appLogs.get(rec.slug) || rec.logs || []).slice(-120),
+  };
+}
+
+function allocateAppPort(slug) {
+  const existing = state.apps.find((a) => a.slug === slug);
+  if (existing && existing.port >= 4200 && existing.port <= 4999) return existing.port;
+  const used = new Set(state.apps.map((a) => a.port).filter(Boolean));
+  for (let p = 4200; p <= 4999; p += 1) {
+    if (!used.has(p)) return p;
+  }
+  return 4200;
+}
+
+let cachedPythonCmd = undefined;
+function detectPythonCommand() {
+  if (cachedPythonCmd !== undefined) return cachedPythonCmd;
+  const candidates = process.platform === 'win32'
+    ? [{ cmd: 'python', prefix: [] }, { cmd: 'py', prefix: ['-3'] }, { cmd: 'python3', prefix: [] }]
+    : [{ cmd: 'python3', prefix: [] }, { cmd: 'python', prefix: [] }];
+  for (const c of candidates) {
+    try {
+      const r = spawnSync(c.cmd, [...c.prefix, '--version'], { shell: false, timeout: 2500, windowsHide: true });
+      if (r.status === 0) {
+        cachedPythonCmd = c;
+        return c;
+      }
+    } catch {}
+  }
+  cachedPythonCmd = null;
+  return null;
+}
+
+function runCommandSafe(cmd, args, cwd, slug, label) {
+  return new Promise((resolve) => {
+    pushAppLog(slug, 'sys', label + ' boshlandi...');
+    let child;
+    try {
+      child = spawn(cmd, args, { shell: false, cwd, windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: '1' } });
+    } catch (e) {
+      pushAppLog(slug, 'err', String((e && e.message) || e));
+      return resolve(false);
+    }
+    child.stdout.on('data', (d) => pushAppLog(slug, 'out', d.toString('utf8')));
+    child.stderr.on('data', (d) => pushAppLog(slug, 'err', d.toString('utf8')));
+    child.on('error', (e) => {
+      pushAppLog(slug, 'err', String((e && e.message) || e));
+      resolve(false);
+    });
+    child.on('close', (code) => {
+      pushAppLog(slug, 'sys', label + ' tugadi (kod: ' + code + ').');
+      resolve(code === 0);
+    });
+  });
+}
+
+function stopAppProcess(slug) {
+  const existing = appProcs.get(slug);
+  if (existing && !existing.killed) {
+    try { existing.kill('SIGTERM'); } catch {}
+    appProcs.delete(slug);
+  }
+  const rec = state.apps.find((a) => a.slug === slug);
+  if (rec) {
+    rec.status = 'stopped';
+    rec.updatedAt = new Date().toISOString();
+    saveState();
+  }
+}
+
+async function startAppProcess(slug, installDeps = false) {
+  const rec = state.apps.find((a) => a.slug === slug);
+  if (!rec) throw new Error('Ilova topilmadi: ' + slug);
+  const appDir = resolveSafe(APPS_DIR, slug);
+  if (!appDir || !fs.existsSync(appDir)) throw new Error('Ilova katalogi topilmadi.');
+  const entryTarget = resolveSafe(appDir, rec.entry);
+  if (!entryTarget || !fs.existsSync(entryTarget)) throw new Error('Entry fayli topilmadi: ' + rec.entry);
+
+  stopAppProcess(slug);
+  const isPython = rec.runtime.startsWith('python');
+  const isWeb = rec.runtime.endsWith('web');
+  if (isWeb) {
+    rec.port = allocateAppPort(slug);
+    rec.url = '/apps/' + slug + '/';
+  } else {
+    rec.port = null;
+    rec.url = null;
+  }
+
+  let execCmd = process.execPath;
+  let execArgs = [rec.entry];
+  if (isPython) {
+    const py = detectPythonCommand();
+    if (!py) {
+      rec.status = 'error';
+      rec.lastError = 'Kompyuterda Python topilmadi (python.org dan o‘rnating).';
+      pushAppLog(slug, 'err', rec.lastError);
+      saveState();
+      return rec;
+    }
+    execCmd = py.cmd;
+    execArgs = [...py.prefix, rec.entry];
+    if (installDeps) {
+      const reqPath = path.join(appDir, 'requirements.txt');
+      if (fs.existsSync(reqPath)) {
+        const reqText = fs.readFileSync(reqPath, 'utf8').split(/\\r?\\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+        if (reqText.length > 0) {
+          await runCommandSafe(py.cmd, [...py.prefix, '-m', 'pip', 'install', '-r', 'requirements.txt'], appDir, slug, 'pip install');
+        }
+      }
+    }
+  } else if (installDeps) {
+    const pkgPath = path.join(appDir, 'package.json');
+    if (fs.existsSync(pkgPath) && !fs.existsSync(path.join(appDir, 'node_modules'))) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (pkg && pkg.dependencies && Object.keys(pkg.dependencies).length > 0) {
+          const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+          await runCommandSafe(npmCmd, ['install', '--omit=dev', '--no-audit', '--no-fund'], appDir, slug, 'npm install');
+        }
+      } catch {}
+    }
+  }
+
+  const safeEnv = { ...process.env, PYTHONUNBUFFERED: '1' };
+  if (rec.env && typeof rec.env === 'object') {
+    for (const [k, v] of Object.entries(rec.env)) {
+      if (/^[A-Z_][A-Z0-9_]{0,63}$/.test(k) && !BLOCKED_ENV_KEYS.has(k)) {
+        safeEnv[k] = String(v);
+      }
+    }
+  }
+  if (isWeb && rec.port) {
+    safeEnv.PORT = String(rec.port);
+    safeEnv.HOST = '127.0.0.1';
+  }
+
+  let child;
+  try {
+    child = spawn(execCmd, execArgs, { shell: false, cwd: appDir, env: safeEnv, windowsHide: true });
+  } catch (e) {
+    rec.status = 'error';
+    rec.lastError = String((e && e.message) || e).slice(0, 220);
+    pushAppLog(slug, 'err', rec.lastError);
+    saveState();
+    return rec;
+  }
+
+  appProcs.set(slug, child);
+  rec.status = 'running';
+  rec.lastError = null;
+  rec.updatedAt = new Date().toISOString();
+  pushAppLog(slug, 'sys', 'Ishga tushdi (' + rec.runtime + (rec.port ? ', port ' + rec.port : '') + ')');
+  saveState();
+
+  child.stdout.on('data', (d) => pushAppLog(slug, 'out', d.toString('utf8')));
+  child.stderr.on('data', (d) => pushAppLog(slug, 'err', d.toString('utf8')));
+  child.on('error', (err) => {
+    if (appProcs.get(slug) === child) appProcs.delete(slug);
+    rec.status = 'error';
+    rec.lastError = String((err && err.message) || err).slice(0, 220);
+    pushAppLog(slug, 'err', rec.lastError);
+    saveState();
+  });
+  child.on('exit', (code) => {
+    if (appProcs.get(slug) === child) {
+      appProcs.delete(slug);
+      rec.status = code === 0 ? 'stopped' : 'error';
+      if (code !== 0) rec.lastError = 'Jarayon xato bilan tugadi (kod: ' + code + ')';
+      pushAppLog(slug, 'sys', 'To‘xtadi (kod: ' + code + ')');
+      rec.updatedAt = new Date().toISOString();
+      saveState();
+    }
+  });
+  return rec;
+}
+
+async function deployManagedApp(payload, actor) {
+  const slug = String(payload.slug || '').trim().toLowerCase();
+  const runtime = String(payload.runtime || '').trim();
+  const entry = String(payload.entry || '').trim().replace(/\\\\/g, '/');
+  const autoStart = payload.autoStart !== false;
+  const files = Array.isArray(payload.files) ? payload.files : [];
+
+  if (!/^[a-z0-9][a-z0-9-]{1,47}$/.test(slug) || slug === 'nodedesk-monitor') {
+    throw new Error('Noto‘g‘ri yoki himoyalangan slug.');
+  }
+  if (!VALID_APP_RUNTIMES.has(runtime)) throw new Error('Noto‘g‘ri runtime: ' + runtime);
+  if (!isSafeAppRelPath(entry)) throw new Error('Noto‘g‘ri entry fayli.');
+  if (!files.length || files.length > 40) throw new Error('1–40 ta fayl yuboring.');
+
+  const appDir = resolveSafe(APPS_DIR, slug);
+  if (!appDir) throw new Error('Xavfsiz bo‘lmagan katalog.');
+
+  const checked = [];
+  let totalBytes = 0;
+  for (const f of files) {
+    const rel = String((f && f.path) || '').trim().replace(/\\\\/g, '/');
+    if (!isSafeAppRelPath(rel)) throw new Error('Ruxsat etilmagan fayl: ' + rel);
+    const target = resolveSafe(appDir, rel);
+    if (!target) throw new Error('Xavfsiz bo‘lmagan yo‘l.');
+    const content = String((f && f.content) || '');
+    totalBytes += Buffer.byteLength(content, 'utf8');
+    if (totalBytes > 4 * 1024 * 1024) throw new Error('Hajm 4 MB dan oshmasin.');
+    checked.push({ rel, target, content });
+  }
+  if (!checked.some((f) => f.rel.toLowerCase() === entry.toLowerCase())) {
+    throw new Error('entry fayli files ichida topilmadi.');
+  }
+
+  const prev = state.apps.find((a) => a.slug === slug);
+  const nextEnv = payload.keepExistingEnv && prev ? { ...prev.env } : {};
+  if (payload.env && typeof payload.env === 'object' && !Array.isArray(payload.env)) {
+    for (const [k, v] of Object.entries(payload.env)) {
+      const key = String(k).trim();
+      if (/^[A-Z_][A-Z0-9_]{0,63}$/.test(key) && !BLOCKED_ENV_KEYS.has(key)) {
+        nextEnv[key] = String(v ?? '').slice(0, 2000);
+      }
+    }
+  }
+
+  stopAppProcess(slug);
+  fs.rmSync(appDir, { recursive: true, force: true });
+  fs.mkdirSync(appDir, { recursive: true });
+  for (const f of checked) {
+    fs.mkdirSync(path.dirname(f.target), { recursive: true });
+    fs.writeFileSync(f.target, f.content, 'utf8');
+  }
+
+  const now = new Date().toISOString();
+  const isWeb = runtime.endsWith('web');
+  const rec = {
+    id: (prev && prev.id) || crypto.randomUUID(),
+    slug,
+    title: String(payload.title || slug).slice(0, 80),
+    description: String(payload.description || '').slice(0, 200),
+    runtime,
+    entry,
+    port: isWeb ? allocateAppPort(slug) : null,
+    url: isWeb ? '/apps/' + slug + '/' : null,
+    filesCount: checked.length,
+    totalBytes,
+    files: checked.map((f) => f.rel),
+    env: nextEnv,
+    envKeys: Object.keys(nextEnv),
+    autoStart,
+    status: 'stopped',
+    lastError: null,
+    deployedBy: actor,
+    deployedAt: now,
+    updatedAt: now,
+    restarts: (prev && prev.restarts) || 0,
+  };
+  state.apps = [rec, ...state.apps.filter((a) => a.slug !== slug)];
+  saveState();
+  addAudit(actor, runtime + ' deploy qilindi', slug);
+
+  if (autoStart) {
+    await startAppProcess(slug, true);
+  }
+  return rec;
+}
+
+// Local reverse proxy for running node-web and python-web apps: /apps/:slug/*
+app.use('/apps/:slug', (req, res) => {
+  const slug = String(req.params.slug || '').trim().toLowerCase();
+  const rec = state.apps.find((a) => a.slug === slug);
+  if (!rec || !rec.runtime.endsWith('web') || !rec.port) {
+    return res.status(404).send('Backend sayt topilmadi.');
+  }
+  if (rec.status !== 'running') {
+    return res.status(502).send('Backend sayt hozir to‘xtatilgan. NodeDesk panelidan ishga tushiring.');
+  }
+  const targetPath = req.url || '/';
+  const proxyReq = http.request({
+    hostname: '127.0.0.1',
+    port: rec.port,
+    path: targetPath,
+    method: req.method,
+    headers: { ...req.headers, host: '127.0.0.1:' + rec.port, 'x-forwarded-prefix': '/apps/' + slug },
+    timeout: 15000,
+  }, (proxyRes) => {
+    res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+    proxyRes.pipe(res, { end: true });
+  });
+  proxyReq.on('error', () => {
+    if (!res.headersSent) res.status(502).send('Backend jarayon javob bermadi (127.0.0.1:' + rec.port + ').');
+  });
+  if (req.body && Object.keys(req.body).length > 0 && req.headers['content-type'] && req.headers['content-type'].includes('application/json')) {
+    const raw = JSON.stringify(req.body);
+    proxyReq.setHeader('content-length', Buffer.byteLength(raw));
+    proxyReq.write(raw);
+    proxyReq.end();
+  } else {
+    req.pipe(proxyReq, { end: true });
+  }
+});
+
+app.get('/api/apps', requireAdmin, (_req, res) => {
+  res.json({ apps: state.apps.map(toPublicApp) });
+});
+app.post('/api/apps', async (req, res) => {
+  const bearer = getBearer(req);
+  let actor = isAdmin(req) ? 'Administrator' : '';
+  if (!actor && bearer.startsWith('nd_live_')) {
+    const found = state.tokens.find((t) => !t.revoked && t.hash === hashToken(bearer));
+    if (found) { found.lastUsedAt = new Date().toISOString(); actor = 'AI Token (' + found.label + ')'; }
+  }
+  if (!actor) return res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
+  try {
+    const rec = await deployManagedApp(req.body || {}, actor);
+    res.status(201).json({ ok: true, app: toPublicApp(rec) });
+  } catch (e) {
+    res.status(400).json({ error: e && e.message ? String(e.message) : 'Deploy xatosi' });
+  }
+});
+app.post('/api/apps/:slug/control', requireAdmin, async (req, res) => {
+  const slug = String(req.params.slug || '').trim().toLowerCase();
+  const action = String((req.body && req.body.action) || '').trim().toLowerCase();
+  const rec = state.apps.find((a) => a.slug === slug);
+  if (!rec) return res.status(404).json({ error: 'Ilova topilmadi.' });
+  try {
+    if (action === 'stop') {
+      stopAppProcess(slug);
+    } else if (action === 'start') {
+      await startAppProcess(slug, false);
+    } else if (action === 'restart') {
+      rec.restarts = (rec.restarts || 0) + 1;
+      await startAppProcess(slug, false);
+    } else {
+      return res.status(400).json({ error: 'action faqat start, stop yoki restart bo‘lsin.' });
+    }
+    addAudit('Administrator', 'Ilova boshqaruvi: ' + action, slug);
+    res.json({ ok: true, app: toPublicApp(rec) });
+  } catch (e) {
+    res.status(500).json({ error: e && e.message ? String(e.message) : 'Boshqaruv xatosi' });
+  }
+});
+app.delete('/api/apps/:slug', requireAdmin, (req, res) => {
+  const slug = String(req.params.slug || '').trim().toLowerCase();
+  stopAppProcess(slug);
+  const appDir = resolveSafe(APPS_DIR, slug);
+  if (appDir) fs.rmSync(appDir, { recursive: true, force: true });
+  state.apps = state.apps.filter((a) => a.slug !== slug);
+  appLogs.delete(slug);
+  saveState();
+  addAudit('Administrator', 'Ilova / bot o‘chirildi', slug);
+  res.json({ ok: true });
+});
+
 // Remote & Terminal
 app.get('/api/remote', requireAdmin, (_req, res) => res.json({ services: state.services, auditLog: state.auditLog, commands: getCommandCatalog() }));
 app.patch('/api/services/:id/toggle', requireAdmin, (req, res) => {
@@ -970,6 +1363,14 @@ async function runRelaySync() {
         diskFreeBytes: snap.diskFreeBytes,
         interfaces: snap.interfaces,
         localUrl: 'http://127.0.0.1:' + PORT,
+        appsStatus: state.apps.map((a) => ({
+          slug: a.slug,
+          status: a.status,
+          port: a.port || null,
+          restarts: a.restarts || 0,
+          lastError: a.lastError || null,
+          logs: (appLogs.get(a.slug) || []).slice(-120),
+        })),
       }),
     });
     const pullRes = await fetch(eff.relayUrl + '/api/relay/pull?limit=5', {
@@ -989,50 +1390,80 @@ async function runRelaySync() {
         if (!/^[a-z0-9][a-z0-9-]{1,47}$/.test(slug) || slug === 'nodedesk-monitor') {
           throw new Error('Noto‘g‘ri yoki himoyalangan slug.');
         }
-        const siteDir = resolveSafe(SITES_DIR, slug);
-        if (!siteDir) throw new Error('Xavfsiz bo‘lmagan katalog.');
-        if (job.type === 'delete') {
-          fs.rmSync(siteDir, { recursive: true, force: true });
-          state.sites = state.sites.filter((s) => s.slug !== slug);
-          addAudit('Monitor Relay', 'Sayt o‘chirildi (sinxron)', slug);
+        if (job.type === 'app-deploy') {
+          const rec = await deployManagedApp(job, 'Monitor Relay (AI)');
+          localUrl = rec.url ? 'http://127.0.0.1:' + PORT + rec.url : null;
+          ok = true;
+        } else if (job.type === 'app-delete') {
+          stopAppProcess(slug);
+          const appDir = resolveSafe(APPS_DIR, slug);
+          if (appDir) fs.rmSync(appDir, { recursive: true, force: true });
+          state.apps = state.apps.filter((a) => a.slug !== slug);
+          appLogs.delete(slug);
+          saveState();
+          addAudit('Monitor Relay', 'Backend ilova / bot o‘chirildi', slug);
+          ok = true;
+        } else if (job.type === 'app-control') {
+          const act = String(job.action || '').trim().toLowerCase();
+          if (act === 'stop') {
+            stopAppProcess(slug);
+          } else if (act === 'start') {
+            await startAppProcess(slug, false);
+          } else if (act === 'restart') {
+            const rec = state.apps.find((a) => a.slug === slug);
+            if (rec) rec.restarts = (rec.restarts || 0) + 1;
+            await startAppProcess(slug, false);
+          } else {
+            throw new Error('Noto‘g‘ri boshqaruv buyrug‘i: ' + act);
+          }
+          addAudit('Monitor Relay', 'Ilova boshqaruvi: ' + act, slug);
           ok = true;
         } else {
-          const files = Array.isArray(job.files) ? job.files : [];
-          if (!files.length) throw new Error('Fayllar ro‘yxati bo‘sh.');
-          const checked = [];
-          let totalBytes = 0;
-          for (const f of files) {
-            const rel = String((f && f.path) || '').trim();
-            const ext = path.extname(rel).toLowerCase();
-            if (!allowedExt.has(ext)) throw new Error('Ruxsat etilmagan fayl: ' + ext);
-            const target = resolveSafe(siteDir, rel);
-            if (!target) throw new Error('Xavfsiz bo‘lmagan yo‘l.');
-            const content = String((f && f.content) || '');
-            totalBytes += Buffer.byteLength(content, 'utf8');
-            checked.push({ rel, target, content });
+          const siteDir = resolveSafe(SITES_DIR, slug);
+          if (!siteDir) throw new Error('Xavfsiz bo‘lmagan katalog.');
+          if (job.type === 'delete') {
+            fs.rmSync(siteDir, { recursive: true, force: true });
+            state.sites = state.sites.filter((s) => s.slug !== slug);
+            addAudit('Monitor Relay', 'Sayt o‘chirildi (sinxron)', slug);
+            ok = true;
+          } else {
+            const files = Array.isArray(job.files) ? job.files : [];
+            if (!files.length) throw new Error('Fayllar ro‘yxati bo‘sh.');
+            const checked = [];
+            let totalBytes = 0;
+            for (const f of files) {
+              const rel = String((f && f.path) || '').trim();
+              const ext = path.extname(rel).toLowerCase();
+              if (!allowedExt.has(ext)) throw new Error('Ruxsat etilmagan fayl: ' + ext);
+              const target = resolveSafe(siteDir, rel);
+              if (!target) throw new Error('Xavfsiz bo‘lmagan yo‘l.');
+              const content = String((f && f.content) || '');
+              totalBytes += Buffer.byteLength(content, 'utf8');
+              checked.push({ rel, target, content });
+            }
+            fs.rmSync(siteDir, { recursive: true, force: true });
+            fs.mkdirSync(siteDir, { recursive: true });
+            for (const f of checked) {
+              fs.mkdirSync(path.dirname(f.target), { recursive: true });
+              fs.writeFileSync(f.target, f.content, 'utf8');
+            }
+            const site = {
+              id: crypto.randomUUID(),
+              slug,
+              title: String(job.title || slug).slice(0, 80),
+              description: String(job.description || '').slice(0, 200),
+              url: '/sites/' + slug + '/',
+              filesCount: checked.length,
+              totalBytes,
+              deployedBy: 'Monitor Relay (AI)',
+              deployedAt: new Date().toISOString(),
+              files: checked.map((f) => f.rel),
+            };
+            state.sites = [site, ...state.sites.filter((s) => s.slug !== slug)];
+            addAudit('Monitor Relay', 'Sayt avtomatik sinxronlandi', site.url);
+            localUrl = 'http://127.0.0.1:' + PORT + site.url;
+            ok = true;
           }
-          fs.rmSync(siteDir, { recursive: true, force: true });
-          fs.mkdirSync(siteDir, { recursive: true });
-          for (const f of checked) {
-            fs.mkdirSync(path.dirname(f.target), { recursive: true });
-            fs.writeFileSync(f.target, f.content, 'utf8');
-          }
-          const site = {
-            id: crypto.randomUUID(),
-            slug,
-            title: String(job.title || slug).slice(0, 80),
-            description: String(job.description || '').slice(0, 200),
-            url: '/sites/' + slug + '/',
-            filesCount: checked.length,
-            totalBytes,
-            deployedBy: 'Monitor Relay (AI)',
-            deployedAt: new Date().toISOString(),
-            files: checked.map((f) => f.rel),
-          };
-          state.sites = [site, ...state.sites.filter((s) => s.slug !== slug)];
-          addAudit('Monitor Relay', 'Sayt avtomatik sinxronlandi', site.url);
-          localUrl = 'http://127.0.0.1:' + PORT + site.url;
-          ok = true;
         }
       } catch (e) {
         errMsg = e && e.message ? String(e.message).slice(0, 180) : 'Sinxronizatsiya xatosi';
@@ -1054,6 +1485,23 @@ async function runRelaySync() {
 }
 setInterval(runRelaySync, 4000).unref();
 setTimeout(runRelaySync, 1500).unref();
+
+// Auto-start managed Node.js/Python apps & bots on agent boot
+setTimeout(() => {
+  for (const a of state.apps) {
+    if (a.autoStart) startAppProcess(a.slug, false).catch(() => undefined);
+  }
+}, 2000).unref();
+
+function cleanupAllApps() {
+  for (const [slug, child] of appProcs.entries()) {
+    try { child.kill('SIGTERM'); } catch {}
+    appProcs.delete(slug);
+  }
+}
+process.on('SIGTERM', () => { cleanupAllApps(); process.exit(0); });
+process.on('SIGINT', () => { cleanupAllApps(); process.exit(0); });
+process.on('exit', cleanupAllApps);
 
 // Serve THIS exact NodeDesk React dashboard
 app.use(express.static(PUBLIC_DIR));
@@ -1362,6 +1810,12 @@ Agar Wi-Fi / router parolingiz bo'lmasa va port \`80\`/\`443\` ni ocha olmasangi
 1. Ochiq **NodeDesk Monitor** saytingizning **AI Deploy** bo'limidan \`nd_live_...\` token yarating.
 2. \`NodeDesk-Server.exe\` ichidagi **AI Deploy -> Monitor Relay** oynasiga (yoki \`%USERPROFILE%\\.nodedesk\\relay.json\` fayliga) Monitor saytining HTTPS manzili va tokenni kiriting.
 3. Endi istalgan AI saytni **Monitor sayti** orqali deploy qiladi, sizning PC esa har 4 soniyada o'zi chiqib uni \`~/.nodedesk/sites/<slug>/\` papkasiga avtomatik sinxronlab oladi (router paroli va port ochish shart emas!).
+
+## 3.1. Backendli saytlar va Botlar (Node.js / Python)
+- **Qo'llab-quvvatlanadigan turlar:** \`node-web\`, \`python-web\`, \`node-bot\`, \`python-bot\`.
+- **Ishga tushirish joyi:** Cloud/Render server faqat fayllarni xavfsiz qabul qiladi va navbatga qo'yadi. Kod **faqat o'zingizning Windows kompyuteringizdagi** \`~/.nodedesk/apps/<slug>/\` papkasida \`shell: false\` rejimida ishlaydi.
+- **Web backendlar:** Avtomatik ichki port (\`4200–4999\`) ajratiladi va \`/apps/<slug>/\` manziliga proksi qilinadi.
+- **Python botlar:** Kompyuteringizda Python 3 o'rnatilgan bo'lishi kerak (\`python\`, \`py -3\` yoki \`python3\` avtomatik aniqlanadi).
 
 ## 4. Istalgan joydan tunnelsiz kirish (Haqiqiy VPS standarti)
 Haqiqiy VPS serverlari tunnel ishlatmaydi — ular to'g'ridan-to'g'ri **Static Public IPv4 + DNS A yozuvi + Port Forwarding + Reverse Proxy (Caddy yoki Nginx) + Let's Encrypt SSL** dan foydalanadi:

@@ -84,6 +84,15 @@ test('build-exe.bat creates Desktop icon, avoids AppData EPERM and cmd.exe synta
   assert.ok(agentFile.content.includes('express.static(PUBLIC_DIR)'));
   assert.ok(agentFile.content.includes("slug: 'nodedesk-monitor'"));
   assert.ok(agentFile.content.includes("req.params.slug === 'nodedesk-monitor'"));
+  assert.ok(agentFile.content.includes('/api/apps'));
+  assert.ok(agentFile.content.includes("/apps/:slug"));
+  assert.ok(agentFile.content.includes('shell: false'));
+  assert.ok(agentFile.content.includes('app-deploy'));
+  assert.ok(agentFile.content.includes('app-control'));
+  assert.ok(agentFile.content.includes('app-delete'));
+  assert.ok(agentFile.content.includes('appsStatus'));
+  assert.ok(agentFile.content.includes('detectPythonCommand'));
+  assert.ok(agentFile.content.includes('spawn('));
 
   const electronFile = files.find((f) => f.path === 'electron/main.js');
   assert.ok(electronFile);

@@ -3,6 +3,7 @@ export type NavSection =
   | 'vpn'
   | 'crypto'
   | 'deploy'
+  | 'apps'
   | 'remote'
   | 'bundle';
 
@@ -199,7 +200,7 @@ export interface RelayAgentStatus {
 
 export interface RelayJobMeta {
   id: string;
-  type: 'deploy' | 'delete';
+  type: 'deploy' | 'delete' | 'app-deploy' | 'app-delete' | 'app-control';
   slug: string;
   title: string;
   filesCount: number;
@@ -222,4 +223,31 @@ export interface RelayLocalConfig {
   tokenPrefix: string;
   lastSyncAt: string | null;
   lastError: string | null;
+}
+
+export type AppRuntime = 'node-web' | 'node-bot' | 'python-web' | 'python-bot';
+
+export type AppRunState = 'running' | 'stopped' | 'error' | 'queued' | 'synced';
+
+export interface ManagedAppMeta {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  runtime: AppRuntime;
+  entry: string;
+  port: number | null;
+  url: string | null;
+  filesCount: number;
+  totalBytes: number;
+  files: string[];
+  envKeys: string[];
+  autoStart: boolean;
+  status: AppRunState;
+  lastError: string | null;
+  deployedBy: string;
+  deployedAt: string;
+  updatedAt: string;
+  logs?: string[];
+  restarts?: number;
 }
