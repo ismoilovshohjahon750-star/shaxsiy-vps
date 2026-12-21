@@ -60,3 +60,19 @@ test('generateAndroidBundleZip packages gradle sources and launcher PNG icons', 
   const iconPng = await zip.file('app/src/main/res/mipmap-xxxhdpi/ic_launcher.png')?.async('nodebuffer');
   assert.ok(iconPng && iconPng.slice(0, 4).toString('hex') === '89504e47', 'Launcher icon must be valid PNG');
 });
+
+test('prebuilt signed NodeDesk-Phone-VPS.apk exists and contains valid Android APK entries', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const apkPath = path.resolve(process.cwd(), 'server', 'assets', 'NodeDesk-Phone-VPS.apk');
+  assert.ok(fs.existsSync(apkPath), 'Compiled NodeDesk-Phone-VPS.apk must exist in server/assets');
+  const buf = fs.readFileSync(apkPath);
+  assert.ok(buf.length > 20000, 'APK should be non-trivial compiled binary');
+  assert.equal(buf.slice(0, 2).toString('utf8'), 'PK', 'APK must be valid ZIP/APK archive');
+
+  const apkZip = await JSZip.loadAsync(buf);
+  assert.ok(apkZip.file('AndroidManifest.xml'), 'APK missing AndroidManifest.xml');
+  assert.ok(apkZip.file('classes.dex'), 'APK missing compiled classes.dex');
+  assert.ok(apkZip.file('resources.arsc'), 'APK missing compiled resources.arsc');
+  assert.ok(apkZip.file('META-INF/NODEDESK.RSA'), 'APK missing RSA signature');
+});

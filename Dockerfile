@@ -20,6 +20,7 @@ RUN npm install --omit=dev
 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/dist-server ./dist-server
+COPY --from=builder /app/server/assets ./server/assets
 
 RUN mkdir -p /app/.data/sites /app/.data/apps && chown -R node:node /app
 USER node

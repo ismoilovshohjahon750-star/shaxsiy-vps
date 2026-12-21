@@ -2758,10 +2758,23 @@ async function start() {
     const host = String(req.get('host') || '').trim();
     const origin = host ? `${proto}://${host}` : undefined;
     const zipBuffer = await generateAndroidBundleZip(origin, state.serverName);
-    addAudit('Administrator', 'Android APK to‘plami yuklab olindi', 'NodeDesk-Android-APK-Kit.zip');
+    addAudit('Administrator', 'Android APK loyiha ZIP yuklab olindi', 'NodeDesk-Android-APK-Kit.zip');
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="NodeDesk-Android-APK-Kit.zip"');
     res.send(zipBuffer);
+  });
+
+  app.get('/api/bundle/android/apk', requireAdmin, (_req, res) => {
+    const apkPath = path.resolve(process.cwd(), 'server', 'assets', 'NodeDesk-Phone-VPS.apk');
+    if (!fs.existsSync(apkPath)) {
+      res.status(404).json({ error: 'Tayyor APK fayli serverda topilmadi.' });
+      return;
+    }
+    addAudit('Administrator', 'Android APK fayli yuklab olindi', 'NodeDesk-Phone-VPS.apk');
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', 'attachment; filename="NodeDesk-Phone-VPS.apk"');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(apkPath);
   });
 
   // Allow "/" to serve the selected primary deployed site while "/monitor" always serves NodeDesk Monitor

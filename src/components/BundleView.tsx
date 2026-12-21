@@ -124,24 +124,14 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
     }
   };
 
-  const handleDownloadZip = async () => {
+  const triggerDownload = async (endpoint: string, filename: string) => {
     setDownloading(true);
     setError('');
     try {
-      const isAndroid = platform === 'android';
-      const query =
-        !isAndroid && activeDomain && validateDomainName(activeDomain)
-          ? `?domain=${encodeURIComponent(activeDomain)}`
-          : '';
-      const endpoint = isAndroid ? '/api/bundle/android/zip' : `/api/bundle/zip${query}`;
-      const filename = isAndroid
-        ? 'NodeDesk-Android-APK-Kit.zip'
-        : 'NodeDesk-PC-Server-EXE-Kit.zip';
-
       const response = await fetch(endpoint, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!response.ok) throw new Error('ZIP arxivni yuklab olib bo‘lmadi.');
+      if (!response.ok) throw new Error(`${filename} faylini yuklab olib bo‘lmadi.`);
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -155,6 +145,18 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
     } finally {
       setDownloading(false);
     }
+  };
+
+  const handleDownloadPrimary = async () => {
+    if (platform === 'android') {
+      await triggerDownload('/api/bundle/android/apk', 'NodeDesk-Phone-VPS.apk');
+      return;
+    }
+    const query =
+      activeDomain && validateDomainName(activeDomain)
+        ? `?domain=${encodeURIComponent(activeDomain)}`
+        : '';
+    await triggerDownload(`/api/bundle/zip${query}`, 'NodeDesk-PC-Server-EXE-Kit.zip');
   };
 
   const handleCreateAndroidToken = async () => {
@@ -229,7 +231,7 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
           <p className="text-sm text-slate-600 dark:text-slate-400">
             {platform === 'android' ? (
               <>
-                ZIP arxiv ichida tayyor <strong>Android Kotlin APK loyihasi</strong>, fonda ishlovchi <strong>Foreground VPS HTTP serveri (:4080)</strong>, GitHub Actions avtomatik <code className="font-mono">.apk</code> yig‘uvchi va Node.js/Python botlar uchun <strong>Termux VPS</strong> skripti bor.
+                To‘g‘ridan-to‘g‘ri telefonga o‘rnatish uchun tayyor imzolangan <strong>NodeDesk-Phone-VPS.apk</strong> fayli, fonda ishlovchi <strong>HTTP VPS serveri (:4080)</strong>, Render API Relay sinxronizatsiyasi va Node.js/Python botlar uchun <strong>Termux VPS</strong> skripti.
               </>
             ) : (
               <>
@@ -238,21 +240,33 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
             )}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={handleDownloadZip}
-          disabled={downloading || shownFiles.length === 0}
-          className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Download className="w-4 h-4" />
-          <span>
-            {downloading
-              ? 'Tayyorlanmoqda...'
-              : platform === 'android'
-                ? 'Android APK Kit (.zip) yuklab olish'
-                : 'ZIP to‘plamni yuklab olish'}
-          </span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleDownloadPrimary}
+            disabled={downloading || shownFiles.length === 0}
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>
+              {downloading
+                ? 'Yuklanmoqda...'
+                : platform === 'android'
+                  ? 'Tayyor APK (.apk) yuklab olish'
+                  : 'ZIP to‘plamni yuklab olish'}
+            </span>
+          </button>
+          {platform === 'android' && (
+            <button
+              type="button"
+              onClick={() => triggerDownload('/api/bundle/android/zip', 'NodeDesk-Android-APK-Kit.zip')}
+              disabled={downloading}
+              className="inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Manba kodi (.zip)</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {error && (
@@ -271,8 +285,8 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
             {[
               {
                 num: '01.',
-                title: 'Alohida .apk faylni yig‘ish',
-                body: 'ZIP ni GitHub reposiga yuklang — Actions ichidagi Build Android APK workflow avtomatik app-debug.apk yaratadi, yoki loyihani Android Studio’da ochib Build APK bosing.',
+                title: 'Tayyor .apk faylni o‘rnating',
+                body: '“Tayyor APK (.apk) yuklab olish” tugmasini bosing — imzolangan NodeDesk-Phone-VPS.apk to‘g‘ridan-to‘g‘ri telefonga yuklanadi va darhol o‘rnatishga tayyor.',
               },
               {
                 num: '02.',

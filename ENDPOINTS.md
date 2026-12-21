@@ -114,8 +114,9 @@ Quyida **Render/Cloud server** (`server.ts`) va **Windows PC Agent** (`agent/ser
 | `POST` | `/api/terminal` | Admin Bearer | Ruxsat etilgan xavfsiz buyruqlarni bajarish (`help`, `status`, `uptime`, `cpu`, `mem`, `disk`, `net`, `vpn`, `services`, `sites`, `date`, `uname`, `whoami`) |
 | `GET` | `/api/bundle/files` | Admin Bearer | Windows `.exe` / Caddy / Nginx to‘plami fayllarini ko‘rish |
 | `GET` | `/api/bundle/zip` | Admin Bearer | Tayyor Windows `.exe` loyiha ZIP arxivini yuklab olish *(Render)* |
-| `GET` | `/api/bundle/android/files` | Admin Bearer | Android Kotlin `.apk` Phone VPS loyihasi va Termux skript fayllarini ko‘rish *(Render)* |
-| `GET` | `/api/bundle/android/zip` | Admin Bearer | Tayyor `NodeDesk-Android-APK-Kit.zip` Android APK + Phone VPS arxivini yuklab olish *(Render)* |
+| `GET` | `/api/bundle/android/apk` | Admin Bearer | Tayyor yig‘ilgan va imzolangan `NodeDesk-Phone-VPS.apk` faylini yuklab olish *(Render)* |
+| `GET` | `/api/bundle/android/files` | Admin Bearer | Android `.apk` Phone VPS loyihasi va Termux skript fayllarini ko‘rish *(Render)* |
+| `GET` | `/api/bundle/android/zip` | Admin Bearer | Android loyiha manba kodi ZIP arxivini yuklab olish *(Render)* |
 
 ---
 
