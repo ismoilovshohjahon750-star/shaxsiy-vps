@@ -291,6 +291,7 @@ const STATUS_META: Record<string, { label: string; dot: string; text: string }> 
 export function AppsView({ token, onNotify }: AppsViewProps) {
   const [apps, setApps] = useState<ManagedAppMeta[]>([]);
   const [pcOnline, setPcOnline] = useState<boolean>(false);
+  const [agentDeviceKind, setAgentDeviceKind] = useState<'windows-pc' | 'android-phone' | 'linux' | null>(null);
   const [failoverActiveCount, setFailoverActiveCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -320,10 +321,12 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
       const data = await apiRequest<{
         apps: ManagedAppMeta[];
         pcOnline?: boolean;
+        agentDeviceKind?: 'windows-pc' | 'android-phone' | 'linux' | null;
         failoverActiveCount?: number;
       }>('/api/apps', token);
       setApps(data.apps ?? []);
       setPcOnline(Boolean(data.pcOnline));
+      setAgentDeviceKind(data.agentDeviceKind ?? null);
       setFailoverActiveCount(Number(data.failoverActiveCount || 0));
     } catch (err) {
       setError((err as Error).message);
@@ -553,7 +556,7 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
             Backend va Botlar
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-2xl">
-            Node.js backend saytlari, Python web ilovalari va Node.js / Python botlarini xavfsiz qabul qilish hamda Windows PC agentda fonda ishga tushirish.
+            Node.js backend saytlari, Python web ilovalari va Node.js / Python botlarini xavfsiz qabul qilish hamda Windows PC yoki Telefon VPS (Termux) agentda fonda ishga tushirish.
           </p>
         </div>
         <button
@@ -575,12 +578,18 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
         }`}
       >
         {pcOnline ? (
-          <>
-            <strong>Asosiy rejim (Shaxsiy PC onlayn):</strong> Barcha ilova va botlar o‘zingizning Windows kompyuteringizda (<code className="font-mono">shell: false</code>) ishlayapti. Agar kompyuteringiz o‘chib qolsa yoki tarmoqdan uzilsa, Render zaxira serveri zaxirasi yoqilgan ilovalarni avtomatik o‘zida ishga tushiradi.
-          </>
+          agentDeviceKind === 'android-phone' ? (
+            <>
+              <strong>Asosiy rejim (Android Telefon VPS onlayn):</strong> Telefon API va statik saytlarni qabul qilmoqda. Node.js / Python botlarni ham telefonda ishlatish uchun <code className="font-mono">termux-vps-setup.sh</code> skriptidan foydalaning, aks holda Render zaxira serveri o‘zi ishlatadi.
+            </>
+          ) : (
+            <>
+              <strong>Asosiy rejim (Shaxsiy PC onlayn):</strong> Barcha ilova va botlar o‘zingizning Windows kompyuteringizda (<code className="font-mono">shell: false</code>) ishlayapti. Agar kompyuteringiz o‘chib qolsa yoki tarmoqdan uzilsa, Render zaxira serveri zaxirasi yoqilgan ilovalarni avtomatik o‘zida ishga tushiradi.
+            </>
+          )
         ) : (
           <>
-            <strong>Render Avto-zaxira (PC oflayn):</strong> Windows PC bilan aloqa yo‘q — zaxirasi yoqilgan ilova va botlar hozir avtomatik tarzda Render serverida ishga tushiriladi{failoverActiveCount > 0 ? ` (${failoverActiveCount} ta faol)` : ''}. Kompyuteringiz qayta yonganda Render zaxira jarayonini to‘xtatib, boshqaruvni PC ga qaytaradi (dublikat bot polling bo‘lmaydi).
+            <strong>Render Avto-zaxira (PC / Telefon oflayn):</strong> Qurilma bilan aloqa yo‘q — zaxirasi yoqilgan ilova va botlar hozir avtomatik tarzda Render serverida ishga tushiriladi{failoverActiveCount > 0 ? ` (${failoverActiveCount} ta faol)` : ''}. Qurilma qayta ulanganda Render zaxira jarayonini to‘xtatib, boshqaruvni qaytaradi.
           </>
         )}
       </div>
@@ -642,7 +651,7 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
                         </span>
                       ) : item.activeHost === 'pc-agent' ? (
                         <span className="text-[11px] font-medium text-teal-700 dark:text-teal-400">
-                          Shaxsiy PC
+                          {agentDeviceKind === 'android-phone' ? 'Telefon VPS (Android)' : 'Shaxsiy PC'}
                         </span>
                       ) : null}
                     </div>

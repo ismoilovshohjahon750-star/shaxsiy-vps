@@ -32,7 +32,7 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof Activity }>
   { id: 'deploy', label: 'AI Deploy', icon: Rocket },
   { id: 'apps', label: 'Backend va Botlar', icon: Server },
   { id: 'remote', label: 'Masofaviy boshqaruv', icon: TerminalSquare },
-  { id: 'bundle', label: 'PC .exe Yuklash', icon: Download },
+  { id: 'bundle', label: 'PC .exe / Android APK', icon: Download },
 ];
 
 export default function App() {
@@ -258,7 +258,7 @@ export default function App() {
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>PC .exe</span>
+              <span>.exe / .apk</span>
             </button>
           </div>
         </header>

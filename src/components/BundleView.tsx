@@ -1,5 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Copy, Download, FileCode, Globe, RefreshCw } from 'lucide-react';
+import {
+  CheckCircle2,
+  Copy,
+  Download,
+  FileCode,
+  Globe,
+  KeyRound,
+  Monitor,
+  RefreshCw,
+  Smartphone,
+} from 'lucide-react';
 import { apiRequest } from './api';
 import { formatBytes, validateDomainName } from '../lib/serverLogic';
 import type { BundleFilePreview, DnsCheckResult, PublicNetworkInfo } from '../lib/types';
@@ -8,6 +18,8 @@ interface BundleViewProps {
   token: string;
   onNotify: (message: string) => void;
 }
+
+type BundlePlatform = 'pc' | 'android';
 
 const IP_TYPE_LABEL: Record<PublicNetworkInfo['ipType'], string> = {
   public: 'Ochiq Public IPv4 (VPS kabi to‘g‘ridan-to‘g‘ri)',
@@ -18,10 +30,15 @@ const IP_TYPE_LABEL: Record<PublicNetworkInfo['ipType'], string> = {
 };
 
 export function BundleView({ token, onNotify }: BundleViewProps) {
+  const [platform, setPlatform] = useState<BundlePlatform>('pc');
   const [files, setFiles] = useState<BundleFilePreview[]>([]);
+  const [androidFiles, setAndroidFiles] = useState<BundleFilePreview[]>([]);
   const [selectedPath, setSelectedPath] = useState<string>('build-exe.bat');
+  const [selectedAndroidPath, setSelectedAndroidPath] = useState<string>('README-ANDROID-UZ.md');
   const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState('');
+  const [androidToken, setAndroidToken] = useState('');
+  const [creatingAndroidToken, setCreatingAndroidToken] = useState(false);
 
   const [netInfo, setNetInfo] = useState<PublicNetworkInfo | null>(null);
   const [domainInput, setDomainInput] = useState('');
@@ -45,6 +62,19 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
     [token],
   );
 
+  const loadAndroidBundleFiles = useCallback(() => {
+    apiRequest<{ files: BundleFilePreview[] }>('/api/bundle/android/files', token)
+      .then((res) => {
+        setAndroidFiles(res.files);
+        setSelectedAndroidPath((prev) =>
+          res.files.some((f) => f.path === prev)
+            ? prev
+            : res.files[0]?.path || 'README-ANDROID-UZ.md',
+        );
+      })
+      .catch((err) => setError((err as Error).message));
+  }, [token]);
+
   const loadPublicInfo = useCallback(() => {
     apiRequest<PublicNetworkInfo>('/api/network/public-info', token)
       .then((info) => {
@@ -60,6 +90,10 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
   useEffect(() => {
     loadBundleFiles(activeDomain);
   }, [loadBundleFiles, activeDomain]);
+
+  useEffect(() => {
+    loadAndroidBundleFiles();
+  }, [loadAndroidBundleFiles]);
 
   useEffect(() => {
     loadPublicInfo();
@@ -94,11 +128,17 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
     setDownloading(true);
     setError('');
     try {
+      const isAndroid = platform === 'android';
       const query =
-        activeDomain && validateDomainName(activeDomain)
+        !isAndroid && activeDomain && validateDomainName(activeDomain)
           ? `?domain=${encodeURIComponent(activeDomain)}`
           : '';
-      const response = await fetch(`/api/bundle/zip${query}`, {
+      const endpoint = isAndroid ? '/api/bundle/android/zip' : `/api/bundle/zip${query}`;
+      const filename = isAndroid
+        ? 'NodeDesk-Android-APK-Kit.zip'
+        : 'NodeDesk-PC-Server-EXE-Kit.zip';
+
+      const response = await fetch(endpoint, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!response.ok) throw new Error('ZIP arxivni yuklab olib bo‘lmadi.');
@@ -106,10 +146,10 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'NodeDesk-PC-Server-EXE-Kit.zip';
+      a.download = filename;
       a.click();
       URL.revokeObjectURL(url);
-      onNotify('NodeDesk-PC-Server-EXE-Kit.zip yuklab olindi.');
+      onNotify(`${filename} yuklab olindi.`);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -117,27 +157,101 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
     }
   };
 
-  const activeFile = files.find((f) => f.path === selectedPath) ?? files[0] ?? null;
+  const handleCreateAndroidToken = async () => {
+    setCreatingAndroidToken(true);
+    setError('');
+    try {
+      const res = await apiRequest<{ plainToken: string }>('/api/deploy/tokens', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          label: `Android Phone VPS (${new Date().toLocaleDateString('uz-UZ')})`,
+          scope: 'deploy:write',
+        }),
+      });
+      setAndroidToken(res.plainToken);
+      onNotify('Android APK uchun API token yaratildi.');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setCreatingAndroidToken(false);
+    }
+  };
+
+  const shownFiles = platform === 'android' ? androidFiles : files;
+  const currentSelectedPath = platform === 'android' ? selectedAndroidPath : selectedPath;
+  const activeFile = shownFiles.find((f) => f.path === currentSelectedPath) ?? shownFiles[0] ?? null;
+  const relayOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://vps.cloudbot.uz';
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div className="space-y-1 max-w-2xl">
+        <div className="space-y-2 max-w-2xl">
+          <div
+            role="tablist"
+            aria-label="Platforma tanlovi"
+            className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 gap-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={platform === 'pc'}
+              onClick={() => setPlatform('pc')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                platform === 'pc'
+                  ? 'bg-teal-700 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              <span>Windows PC (.exe)</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={platform === 'android'}
+              onClick={() => setPlatform('android')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                platform === 'android'
+                  ? 'bg-teal-700 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span>Android Telefon (.apk)</span>
+            </button>
+          </div>
+
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Windows PC (.exe) va to‘g‘ridan-to‘g‘ri VPS
+            {platform === 'android'
+              ? 'Android APK va Telefon VPS tizimi'
+              : 'Windows PC (.exe) va to‘g‘ridan-to‘g‘ri VPS'}
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            ZIP arxiv ichida <strong>NodeDesk monitoring sayti</strong>, <strong>icon</strong>, Electron fon serveri va <strong>tunnelsiz haqiqiy VPS tizimi</strong> (Real Public IP + DNS <code className="font-mono">A</code> + Port Forwarding + <strong>Caddy / Nginx</strong> + Let’s Encrypt SSL) jamlangan.
+            {platform === 'android' ? (
+              <>
+                ZIP arxiv ichida tayyor <strong>Android Kotlin APK loyihasi</strong>, fonda ishlovchi <strong>Foreground VPS HTTP serveri (:4080)</strong>, GitHub Actions avtomatik <code className="font-mono">.apk</code> yig‘uvchi va Node.js/Python botlar uchun <strong>Termux VPS</strong> skripti bor.
+              </>
+            ) : (
+              <>
+                ZIP arxiv ichida <strong>NodeDesk monitoring sayti</strong>, <strong>icon</strong>, Electron fon serveri va <strong>tunnelsiz haqiqiy VPS tizimi</strong> (Real Public IP + DNS <code className="font-mono">A</code> + Port Forwarding + <strong>Caddy / Nginx</strong> + Let’s Encrypt SSL) jamlangan.
+              </>
+            )}
           </p>
         </div>
         <button
           type="button"
           onClick={handleDownloadZip}
-          disabled={downloading || files.length === 0}
+          disabled={downloading || shownFiles.length === 0}
           className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Download className="w-4 h-4" />
-          <span>{downloading ? 'Tayyorlanmoqda...' : 'ZIP to‘plamni yuklab olish'}</span>
+          <span>
+            {downloading
+              ? 'Tayyorlanmoqda...'
+              : platform === 'android'
+                ? 'Android APK Kit (.zip) yuklab olish'
+                : 'ZIP to‘plamni yuklab olish'}
+          </span>
         </button>
       </div>
 
@@ -150,43 +264,154 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
         </div>
       )}
 
-      {/* 3-step build guide */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {[
-          {
-            num: '01.',
-            title: 'Desktopga icon va .exe',
-            body: 'Arxivni C:\\NodeDesk papkasiga chiqaring va build-exe.bat ni bosing. NodeDesk-Server.exe yaratilib, Ish stoliga iconi qo‘yiladi.',
-          },
-          {
-            num: '02.',
-            title: 'Fonda ishlaydi va o‘zi deploy',
-            body: 'Shu monitoring sayti serverning o‘ziga deploy qilingan (/). Oynani yopsangiz ham server System Tray’da fonda ishlab turadi va Windows yoqilganda avtomatik boshlanadi.',
-          },
-          {
-            num: '03.',
-            title: 'Tunnelsiz haqiqiy VPS kirish',
-            body: 'Static Public IP + domeningiz DNS A yozuvi + routerda 80/443/51820 portlarini oching va setup-direct-vps.bat (Caddy + Let’s Encrypt SSL) ni ishga tushiring.',
-          },
-        ].map((step) => (
-          <div
-            key={step.num}
-            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-1.5"
-          >
-            <div className="text-xs font-mono font-semibold text-teal-700 dark:text-teal-400">
-              {step.num}
-            </div>
-            <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-              {step.title}
-            </h2>
-            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-              {step.body}
-            </p>
+      {platform === 'android' ? (
+        <>
+          {/* 3-step Android build & Phone VPS guide */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {[
+              {
+                num: '01.',
+                title: 'Alohida .apk faylni yig‘ish',
+                body: 'ZIP ni GitHub reposiga yuklang — Actions ichidagi Build Android APK workflow avtomatik app-debug.apk yaratadi, yoki loyihani Android Studio’da ochib Build APK bosing.',
+              },
+              {
+                num: '02.',
+                title: 'API orqali NodeDesk’ga ulash',
+                body: 'Telefonda APK ni ochib quyidagi Relay API URL va nd_live_ tokenni kiriting, “VPS ni yoqish” tugmasini bosing. Telefon CPU/RAM/batareya ko‘rinadi va saytlar telefonga keladi.',
+              },
+              {
+                num: '03.',
+                title: 'Telefon = Haqiqiy VPS (Termux)',
+                body: 'APK ichidagi server statik saytlar va HTTP API ni :4080 portda beradi. Node.js va Python botlarni ham telefonda yurgizish uchun Termux’da termux-vps-setup.sh ni ishga tushiring.',
+              },
+            ].map((step) => (
+              <div
+                key={step.num}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-1.5"
+              >
+                <div className="text-xs font-mono font-semibold text-teal-700 dark:text-teal-400">
+                  {step.num}
+                </div>
+                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                  {step.title}
+                </h2>
+                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                  {step.body}
+                </p>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
 
-      {/* Direct VPS (No Tunnel) Public IP & DNS check */}
+          {/* 1-click Android API connection settings */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                  APK ni API orqali ulash sozlamalari
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Shu URL va bir martalik tokenni Android ilovadagi Relay sozlamasiga kiriting. Telefon uzilsa Render zaxira serveri o‘zi davom ettiradi.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={creatingAndroidToken}
+                onClick={handleCreateAndroidToken}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-teal-700 hover:bg-teal-800 text-white disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>
+                  {creatingAndroidToken ? 'Yaratilmoqda...' : 'API token yaratish (Android uchun)'}
+                </span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">Relay API URL</div>
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white truncate">
+                    {relayOrigin}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(relayOrigin);
+                    onNotify('Relay API URL nusxalandi.');
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-white dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Nusxalash</span>
+                </button>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Android API Token (nd_live_...)
+                  </div>
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white truncate">
+                    {androidToken || 'Yuqoridagi tugma bilan yangi token yarating'}
+                  </div>
+                </div>
+                {androidToken && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(androidToken);
+                      onNotify('Android API token nusxalandi.');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-white dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Nusxalash</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </>
+      ) : (
+        <>
+          {/* 3-step PC build guide */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {[
+              {
+                num: '01.',
+                title: 'Desktopga icon va .exe',
+                body: 'Arxivni C:\\NodeDesk papkasiga chiqaring va build-exe.bat ni bosing. NodeDesk-Server.exe yaratilib, Ish stoliga iconi qo‘yiladi.',
+              },
+              {
+                num: '02.',
+                title: 'Fonda ishlaydi va o‘zi deploy',
+                body: 'Shu monitoring sayti serverning o‘ziga deploy qilingan (/). Oynani yopsangiz ham server System Tray’da fonda ishlab turadi va Windows yoqilganda avtomatik boshlanadi.',
+              },
+              {
+                num: '03.',
+                title: 'Tunnelsiz haqiqiy VPS kirish',
+                body: 'Static Public IP + domeningiz DNS A yozuvi + routerda 80/443/51820 portlarini oching va setup-direct-vps.bat (Caddy + Let’s Encrypt SSL) ni ishga tushiring.',
+              },
+            ].map((step) => (
+              <div
+                key={step.num}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-1.5"
+              >
+                <div className="text-xs font-mono font-semibold text-teal-700 dark:text-teal-400">
+                  {step.num}
+                </div>
+                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                  {step.title}
+                </h2>
+                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                  {step.body}
+                </p>
+              </div>
+            ))}
+          </div>
+
+      {/* Direct VPS (No Tunnel) Public IP & DNS check (shown on PC tab) */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -293,21 +518,27 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
           </div>
         </div>
       </div>
+      </>
+      )}
 
       {/* File Inspector */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
         <div className="xl:col-span-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-sm font-semibold text-slate-900 dark:text-white">
-            To‘plam ichidagi fayllar ({files.length})
+            To‘plam ichidagi fayllar ({shownFiles.length})
           </div>
-          <div className="divide-y divide-slate-100 dark:divide-slate-800">
-            {files.map((file) => {
-              const active = file.path === selectedPath;
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[480px] overflow-y-auto">
+            {shownFiles.map((file) => {
+              const active = file.path === currentSelectedPath;
               return (
                 <button
                   key={file.path}
                   type="button"
-                  onClick={() => setSelectedPath(file.path)}
+                  onClick={() =>
+                    platform === 'android'
+                      ? setSelectedAndroidPath(file.path)
+                      : setSelectedPath(file.path)
+                  }
                   className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
                     active
                       ? 'bg-teal-50/70 dark:bg-teal-950/30'

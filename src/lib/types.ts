@@ -51,7 +51,10 @@ export interface SystemSnapshot {
   vpnPeersCount: number;
   deployedSitesCount: number;
   alertLevel: 'normal' | 'warning' | 'critical';
-  telemetrySource?: 'pc-agent' | 'local-host';
+  telemetrySource?: 'pc-agent' | 'phone-agent' | 'local-host';
+  deviceKind?: 'windows-pc' | 'android-phone' | 'linux';
+  batteryPercent?: number;
+  isCharging?: boolean;
 }
 
 export interface VpnServerConfig {
@@ -196,6 +199,9 @@ export interface RelayAgentStatus {
   localUrl: string;
   lastSeenAt: string;
   online: boolean;
+  deviceKind?: 'windows-pc' | 'android-phone' | 'linux';
+  batteryPercent?: number;
+  isCharging?: boolean;
 }
 
 export interface RelayJobMeta {

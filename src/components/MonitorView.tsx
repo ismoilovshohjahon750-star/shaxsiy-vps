@@ -74,7 +74,17 @@ export function MonitorView({ metrics, loading, onNavigate }: MonitorViewProps) 
             <span>{metrics.platform} ({metrics.arch})</span>
             <span aria-hidden="true" className="mx-2 text-slate-300 dark:text-slate-700">·</span>
             <span className={`font-medium ${alertColor}`}>{alertLabel}</span>
-            {metrics.telemetrySource === 'pc-agent' ? (
+            {metrics.telemetrySource === 'phone-agent' ? (
+              <>
+                <span aria-hidden="true" className="mx-2 text-slate-300 dark:text-slate-700">·</span>
+                <span className="font-medium text-teal-700 dark:text-teal-400">
+                  Android Telefon VPS (onlayn)
+                  {typeof metrics.batteryPercent === 'number'
+                    ? ` · Batareya: ${metrics.batteryPercent}%${metrics.isCharging ? ' (zaryadda)' : ''}`
+                    : ''}
+                </span>
+              </>
+            ) : metrics.telemetrySource === 'pc-agent' ? (
               <>
                 <span aria-hidden="true" className="mx-2 text-slate-300 dark:text-slate-700">·</span>
                 <span className="font-medium text-teal-700 dark:text-teal-400">Shaxsiy PC agenti (onlayn)</span>
@@ -82,7 +92,7 @@ export function MonitorView({ metrics, loading, onNavigate }: MonitorViewProps) 
             ) : (
               <>
                 <span aria-hidden="true" className="mx-2 text-slate-300 dark:text-slate-700">·</span>
-                <span className="font-medium text-amber-700 dark:text-amber-400">Render zaxira serveri (PC oflayn — Failover)</span>
+                <span className="font-medium text-amber-700 dark:text-amber-400">Render zaxira serveri (PC/Telefon oflayn — Failover)</span>
               </>
             )}
           </p>

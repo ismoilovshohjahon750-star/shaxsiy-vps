@@ -22,6 +22,7 @@ import {
   type ScryptHashRecord,
 } from './server/security.ts';
 import { buildExeBundleFiles, generateExeBundleZip } from './server/bundleBuilder.ts';
+import { buildAndroidBundleFiles, generateAndroidBundleZip } from './server/androidBundleBuilder.ts';
 import {
   buildLlmsTxt,
   classifyIpv4,
@@ -1169,6 +1170,8 @@ async function start() {
       const diskTotal = agent.diskTotalBytes ?? base.diskTotalBytes;
       const diskUsed = agent.diskUsedBytes ?? base.diskUsedBytes;
       const diskFree = agent.diskFreeBytes ?? Math.max(0, diskTotal - diskUsed);
+      const telemetrySource =
+        agent.deviceKind === 'android-phone' ? 'phone-agent' : 'pc-agent';
       res.json({
         ...base,
         hostname: agent.hostname || base.hostname,
@@ -1193,7 +1196,10 @@ async function start() {
             : base.interfaces,
         history: relayHistory.length > 0 ? [...relayHistory] : base.history,
         alertLevel: evaluateAlertLevel(agent.cpuPercent, agent.memoryPercent, agent.diskPercent),
-        telemetrySource: 'pc-agent',
+        telemetrySource,
+        deviceKind: agent.deviceKind,
+        batteryPercent: agent.batteryPercent,
+        isCharging: agent.isCharging,
       });
       return;
     }
@@ -1611,8 +1617,9 @@ async function start() {
     }
     const list = (state.apps ?? []).map(toPublicApp);
     const pcOnline = isPcAgentOnline();
+    const agentDeviceKind = pcOnline ? state.relayAgent?.deviceKind || 'windows-pc' : null;
     const failoverActiveCount = list.filter((a) => a.activeHost === 'render-cloud' && a.status === 'running').length;
-    res.json({ apps: list, pcOnline, failoverActiveCount });
+    res.json({ apps: list, pcOnline, agentDeviceKind, failoverActiveCount });
   });
 
   app.get('/api/apps/:slug', (req, res) => {
@@ -2161,6 +2168,16 @@ async function start() {
     const cpuPercent = clampPct(req.body?.cpuPercent);
     const memoryPercent = clampPct(req.body?.memoryPercent);
     const diskPercent = clampPct(req.body?.diskPercent);
+    const rawKind = String(req.body?.deviceKind || '').trim();
+    const deviceKind: 'windows-pc' | 'android-phone' | 'linux' =
+      rawKind === 'android-phone' || rawKind === 'linux' ? rawKind : 'windows-pc';
+    const rawBattery = req.body?.batteryPercent;
+    const batteryPercent =
+      rawBattery !== undefined && rawBattery !== null && Number.isFinite(Number(rawBattery))
+        ? Math.min(100, Math.max(0, Math.round(Number(rawBattery))))
+        : undefined;
+    const isCharging =
+      typeof req.body?.isCharging === 'boolean' ? req.body.isCharging : undefined;
 
     state.relayAgent = {
       hostname,
@@ -2182,6 +2199,9 @@ async function start() {
       interfaces: interfaces.length > 0 ? interfaces : undefined,
       localUrl,
       lastSeenAt: new Date().toISOString(),
+      deviceKind,
+      batteryPercent,
+      isCharging,
     };
     relayHistory.push({
       timestamp: new Date().toLocaleTimeString('uz-UZ', {
@@ -2721,6 +2741,26 @@ async function start() {
     addAudit('Administrator', 'Windows .exe to‘plami yuklab olindi', 'NodeDesk-PC-Server-EXE-Kit.zip');
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="NodeDesk-PC-Server-EXE-Kit.zip"');
+    res.send(zipBuffer);
+  });
+
+  // ---- Android APK Phone VPS Builder Bundle ----
+  app.get('/api/bundle/android/files', requireAdmin, (req, res) => {
+    const proto = String(req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.get('host') || '').trim();
+    const origin = host ? `${proto}://${host}` : undefined;
+    const files = buildAndroidBundleFiles(origin, state.serverName);
+    res.json({ files });
+  });
+
+  app.get('/api/bundle/android/zip', requireAdmin, async (req, res) => {
+    const proto = String(req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.get('host') || '').trim();
+    const origin = host ? `${proto}://${host}` : undefined;
+    const zipBuffer = await generateAndroidBundleZip(origin, state.serverName);
+    addAudit('Administrator', 'Android APK to‘plami yuklab olindi', 'NodeDesk-Android-APK-Kit.zip');
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="NodeDesk-Android-APK-Kit.zip"');
     res.send(zipBuffer);
   });
 
