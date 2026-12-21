@@ -404,3 +404,85 @@ export function generateAiAppDeployPrompt(
     `- Server avtomatik Windows PC agentga sinxronlaydi va fonda ishga tushiradi.`,
   ].join('\n');
 }
+
+export function generateUniversalAiPrompt(
+  baseUrl: string,
+  tokenPlaceholder: string,
+  slugHint = 'mening-loyiham',
+): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  return [
+    `Quyidagi shaxsiy NodeDesk VPS serverimga statik sayt, Node.js/Python backend yoki bot deploy qila olasan.`,
+    ``,
+    `Server manzili: ${cleanBase}`,
+    `Avtorizatsiya header (barcha so‘rovlarga): Authorization: Bearer ${tokenPlaceholder}`,
+    `To‘liq API hujjati: ${cleanBase}/api/ai/manifest  (yoki ${cleanBase}/llms.txt)`,
+    ``,
+    `1) Statik sayt (HTML/CSS/JS) joylash:`,
+    `   POST ${cleanBase}/api/deploy`,
+    `   { "slug": "${slugHint}", "title": "Sayt", "files": [{ "path": "index.html", "content": "<!doctype html>..." }] }`,
+    `   Ko‘rish: ${cleanBase}/sites/${slugHint}/`,
+    ``,
+    `2) Backend sayt yoki bot (node-web | node-bot | python-web | python-bot) joylash:`,
+    `   POST ${cleanBase}/api/apps`,
+    `   {`,
+    `     "slug": "${slugHint}",`,
+    `     "title": "Ilova / Bot",`,
+    `     "runtime": "python-bot",`,
+    `     "entry": "bot.py",`,
+    `     "autoStart": true,`,
+    `     "env": { "BOT_TOKEN": "<TOKEN>" },`,
+    `     "files": [{ "path": "bot.py", "content": "..." }]`,
+    `   }`,
+    ``,
+    `3) Holat va loglarni tekshirish (AI o‘zi xatoni ko‘rib tuzatishi uchun):`,
+    `   GET ${cleanBase}/api/apps`,
+    `   GET ${cleanBase}/api/apps/${slugHint}`,
+    `   GET ${cleanBase}/api/deploy/sites`,
+    ``,
+    `4) Ishga tushirish / to‘xtatish / qayta yuklash:`,
+    `   POST ${cleanBase}/api/apps/${slugHint}/control   { "action": "start" | "stop" | "restart" }`,
+    ``,
+    `5) O‘chirish (faqat deploy:full token bilan):`,
+    `   DELETE ${cleanBase}/api/apps/${slugHint}`,
+    `   DELETE ${cleanBase}/api/deploy/sites/${slugHint}`,
+    ``,
+    `Qoidalar:`,
+    `- slug: faqat kichik lotin harflar, raqam va chiziqcha (2–48 belgi).`,
+    `- Backend web ilovalar PORT (process.env.PORT / os.environ["PORT"]) va 127.0.0.1 hostida ishlasin.`,
+    `- Deploy natijasida qaytgan URL yoki holat/log natijasini menga yozib ber.`,
+  ].join('\n');
+}
+
+export function buildLlmsTxt(baseUrl: string): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  return [
+    `# NodeDesk Personal VPS & Bot Host — AI Deploy API`,
+    ``,
+    `Base URL: ${cleanBase}`,
+    `Authentication: Header \`Authorization: Bearer <nd_live_token>\``,
+    `Machine-readable manifest: ${cleanBase}/api/ai/manifest`,
+    ``,
+    `## Endpoints`,
+    `- GET  /api/ai/manifest            (public) Full JSON API spec`,
+    `- GET  /api/deploy/sites           (Bearer) List deployed static sites`,
+    `- POST /api/deploy                 (Bearer) Deploy static site (requires index.html; max 25 files / 4 MB)`,
+    `- DELETE /api/deploy/sites/:slug   (Bearer deploy:full) Delete a static site`,
+    `- GET  /api/apps                   (Bearer) List backend apps & bots (secrets masked)`,
+    `- GET  /api/apps/:slug             (Bearer) Get single app/bot status and last 120 log lines`,
+    `- POST /api/apps                   (Bearer) Deploy node-web, node-bot, python-web, or python-bot (max 40 files / 4 MB)`,
+    `- POST /api/apps/:slug/control     (Bearer) Body: {"action":"start"|"stop"|"restart"}`,
+    `- DELETE /api/apps/:slug           (Bearer deploy:full) Delete an app or bot`,
+    ``,
+    `## Runtimes`,
+    `- node-web   (HTTP backend, listens on HOST=127.0.0.1 and PORT env var, proxied at /apps/:slug/)`,
+    `- python-web (HTTP backend, listens on HOST=127.0.0.1 and PORT env var, proxied at /apps/:slug/)`,
+    `- node-bot   (Background Node.js bot/worker)`,
+    `- python-bot (Background Python 3 bot/worker)`,
+    ``,
+    `## Security`,
+    `- Uploaded backend/bot code is validated and queued; it executes only on the owner's local Windows PC agent with shell: false.`,
+    `- Secret env var values are never returned by GET endpoints.`,
+  ].join('\n');
+}
+

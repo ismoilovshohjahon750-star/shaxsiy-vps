@@ -11,6 +11,8 @@ import {
   formatWireGuardClientConfig,
   generateAiAppDeployPrompt,
   generateAiDeployPrompt,
+  generateUniversalAiPrompt,
+  buildLlmsTxt,
   parseEnvText,
   sanitizeSlug,
   validateAppRuntime,
@@ -169,4 +171,20 @@ test('generateAiAppDeployPrompt targets /api/apps with chosen runtime', () => {
   assert.ok(prompt.includes('"runtime": "python-bot"'));
   assert.ok(prompt.includes('"entry": "bot.py"'));
   assert.ok(prompt.includes('Authorization: Bearer nd_live_xyz'));
+});
+
+test('generateUniversalAiPrompt and buildLlmsTxt expose full AI deploy surface', () => {
+  const prompt = generateUniversalAiPrompt('https://vps.cloudbot.uz/', 'nd_live_all', 'shop');
+  assert.ok(prompt.includes('POST https://vps.cloudbot.uz/api/deploy'));
+  assert.ok(prompt.includes('POST https://vps.cloudbot.uz/api/apps'));
+  assert.ok(prompt.includes('GET https://vps.cloudbot.uz/api/apps/shop'));
+  assert.ok(prompt.includes('POST https://vps.cloudbot.uz/api/apps/shop/control'));
+  assert.ok(prompt.includes('/api/ai/manifest'));
+  assert.ok(prompt.includes('Authorization: Bearer nd_live_all'));
+
+  const llms = buildLlmsTxt('https://vps.cloudbot.uz/');
+  assert.ok(llms.includes('/api/deploy'));
+  assert.ok(llms.includes('/api/apps/:slug/control'));
+  assert.ok(llms.includes('python-bot'));
+  assert.ok(llms.includes('shell: false'));
 });

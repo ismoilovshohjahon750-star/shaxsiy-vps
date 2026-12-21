@@ -1,7 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Copy, ExternalLink, Link2, Plus, Rocket, Trash2 } from 'lucide-react';
 import { apiRequest } from './api';
-import { formatBytes, generateAiDeployPrompt, sanitizeSlug } from '../lib/serverLogic';
+import {
+  formatBytes,
+  generateAiDeployPrompt,
+  generateUniversalAiPrompt,
+  sanitizeSlug,
+} from '../lib/serverLogic';
 import type {
   DeployedSite,
   DeployTokenMeta,
@@ -46,6 +51,8 @@ export function DeployView({ token, onNotify, onNavigate }: DeployViewProps) {
 
   // Token creation
   const [label, setLabel] = useState('');
+  const [tokenScope, setTokenScope] = useState<'deploy:write' | 'deploy:full'>('deploy:write');
+  const [promptMode, setPromptMode] = useState<'universal' | 'static'>('universal');
   const [newPlainToken, setNewPlainToken] = useState('');
 
   // Direct deploy form
@@ -155,7 +162,7 @@ export function DeployView({ token, onNotify, onNavigate }: DeployViewProps) {
         token,
         {
           method: 'POST',
-          body: JSON.stringify({ label, scope: 'deploy:write' }),
+          body: JSON.stringify({ label, scope: tokenScope }),
         },
       );
       setTokens((prev) => [res.tokenMeta, ...prev]);
@@ -237,11 +244,18 @@ export function DeployView({ token, onNotify, onNavigate }: DeployViewProps) {
     }
   };
 
-  const aiPrompt = generateAiDeployPrompt(
-    origin,
-    newPlainToken || '<SIZNING_ND_LIVE_TOKENINGIZ>',
-    sanitizeSlug(slug) || 'mening-saytim',
-  );
+  const aiPrompt =
+    promptMode === 'universal'
+      ? generateUniversalAiPrompt(
+          origin,
+          newPlainToken || '<SIZNING_ND_LIVE_TOKENINGIZ>',
+          sanitizeSlug(slug) || 'mening-loyiham',
+        )
+      : generateAiDeployPrompt(
+          origin,
+          newPlainToken || '<SIZNING_ND_LIVE_TOKENINGIZ>',
+          sanitizeSlug(slug) || 'mening-saytim',
+        );
 
   if (loading) {
     return (
@@ -447,21 +461,45 @@ export function DeployView({ token, onNotify, onNavigate }: DeployViewProps) {
             </p>
           </div>
 
-          <form onSubmit={handleCreateToken} className="flex gap-2">
-            <input
-              aria-label="Token nomi"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              placeholder="Masalan: AI Agent #1"
-              className="flex-1 min-w-0 px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-            />
-            <button
-              type="submit"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Yaratish</span>
-            </button>
+          <form onSubmit={handleCreateToken} className="space-y-2.5">
+            <div className="flex gap-2">
+              <input
+                aria-label="Token nomi"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder="Masalan: AI Agent #1"
+                className="flex-1 min-w-0 px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Yaratish</span>
+              </button>
+            </div>
+            <div className="flex items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="radio"
+                  name="tokenScope"
+                  checked={tokenScope === 'deploy:write'}
+                  onChange={() => setTokenScope('deploy:write')}
+                  className="text-teal-700 focus:ring-teal-600"
+                />
+                <span>Deploy + log + start/stop</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="radio"
+                  name="tokenScope"
+                  checked={tokenScope === 'deploy:full'}
+                  onChange={() => setTokenScope('deploy:full')}
+                  className="text-teal-700 focus:ring-teal-600"
+                />
+                <span>To‘liq (+ o‘chirish)</span>
+              </label>
+            </div>
           </form>
 
           {newPlainToken && (
@@ -518,26 +556,61 @@ export function DeployView({ token, onNotify, onNavigate }: DeployViewProps) {
         </div>
 
         <div className="xl:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
                 AI uchun tayyor ulanish ko‘rsatmasi
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Ushbu ko‘rsatmani AI agentga yuboring — sayt avtomatik deploy qilinadi.
+                Ushbu ko‘rsatmani AI agentga yuboring — u sayt, backend va botlarni deploy qilib loglarini ham ko‘ra oladi.
+                {' '}
+                <a
+                  href="/llms.txt"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-teal-700 dark:text-teal-400 hover:underline font-mono"
+                >
+                  /llms.txt
+                </a>
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                navigator.clipboard.writeText(aiPrompt);
-                onNotify('AI Deploy ko‘rsatmasi nusxalandi.');
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-700 dark:text-teal-400 border border-teal-200 dark:border-teal-800 rounded-lg hover:bg-teal-50 dark:hover:bg-teal-950/40 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              <span>Promptni nusxalash</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setPromptMode('universal')}
+                  className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                    promptMode === 'universal'
+                      ? 'bg-teal-700 text-white'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Hammasi
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPromptMode('static')}
+                  className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                    promptMode === 'static'
+                      ? 'bg-teal-700 text-white'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Faqat sayt
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(aiPrompt);
+                  onNotify('AI Deploy ko‘rsatmasi nusxalandi.');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-700 dark:text-teal-400 border border-teal-200 dark:border-teal-800 rounded-lg hover:bg-teal-50 dark:hover:bg-teal-950/40 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Nusxalash</span>
+              </button>
+            </div>
           </div>
           <pre className="text-xs font-mono leading-relaxed bg-slate-950 text-slate-100 rounded-lg p-4 overflow-x-auto max-h-96">
             {aiPrompt}

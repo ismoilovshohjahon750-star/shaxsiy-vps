@@ -338,7 +338,42 @@ app.use(express.json({ limit: '6mb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  const p = req.path;
+  if (p === '/api/deploy' || p === '/api/deploy/sites' || p.startsWith('/api/deploy/sites/') || p === '/api/apps' || p.startsWith('/api/apps/') || p === '/api/ai/manifest' || p === '/llms.txt') {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    if (req.method === 'OPTIONS') return res.status(204).end();
+  }
   next();
+});
+
+app.get('/llms.txt', (req, res) => {
+  const origin = req.protocol + '://' + req.get('host');
+  res.type('text/plain; charset=utf-8').send([
+    '# NodeDesk PC Server — AI Deploy API',
+    'Base URL: ' + origin,
+    'Auth: Authorization: Bearer <nd_live_token>',
+    'Manifest: ' + origin + '/api/ai/manifest',
+    'POST /api/deploy — Static site (index.html required)',
+    'GET  /api/deploy/sites — List static sites',
+    'POST /api/apps — Backend/bot (node-web | node-bot | python-web | python-bot)',
+    'GET  /api/apps — List apps & bots (secrets masked)',
+    'GET  /api/apps/:slug — Single app/bot status + logs',
+    'POST /api/apps/:slug/control — {"action":"start"|"stop"|"restart"}',
+    'DELETE /api/apps/:slug — Delete app/bot (deploy:full)',
+    'DELETE /api/deploy/sites/:slug — Delete static site (deploy:full)',
+  ].join('\\n'));
+});
+app.get('/api/ai/manifest', (req, res) => {
+  const origin = req.protocol + '://' + req.get('host');
+  res.json({
+    name: 'NodeDesk PC Server AI Deploy API',
+    baseUrl: origin,
+    auth: { type: 'Bearer', header: 'Authorization: Bearer <nd_live_token>' },
+    runtimes: ['node-web', 'node-bot', 'python-web', 'python-bot'],
+    endpoints: ['/api/deploy', '/api/deploy/sites', '/api/apps', '/api/apps/:slug', '/api/apps/:slug/control'],
+  });
 });
 
 function readJson(file, fallback) {
@@ -496,6 +531,19 @@ function isAdmin(req) { return !!verifySessionToken(getBearer(req)); }
 function requireAdmin(req, res, next) {
   if (!isAdmin(req)) return res.status(401).json({ error: 'Administrator avtorizatsiyasi talab qilinadi.' });
   next();
+}
+function getAiActor(req, requiredScope) {
+  if (isAdmin(req)) return 'Administrator';
+  const bearer = getBearer(req);
+  if (bearer.startsWith('nd_live_')) {
+    const found = state.tokens.find((t) => !t.revoked && t.hash === hashToken(bearer));
+    if (found) {
+      if (requiredScope === 'full' && found.scope !== 'deploy:full') return '';
+      found.lastUsedAt = new Date().toISOString();
+      return 'AI Token (' + found.label + ')';
+    }
+  }
+  return '';
 }
 function getCommandCatalog() {
   return [
@@ -777,7 +825,8 @@ app.get('/api/deploy/overview', requireAdmin, (_req, res) => {
 });
 app.post('/api/deploy/tokens', requireAdmin, (req, res) => {
   const raw = 'nd_live_' + crypto.randomBytes(24).toString('base64url');
-  const stored = { id: crypto.randomUUID(), label: String((req.body && req.body.label) || 'AI Agent'), prefix: raw.slice(0, 14) + '...', scope: 'deploy:write', hash: hashToken(raw), createdAt: new Date().toISOString(), lastUsedAt: null, revoked: false };
+  const scope = req.body && req.body.scope === 'deploy:full' ? 'deploy:full' : 'deploy:write';
+  const stored = { id: crypto.randomUUID(), label: String((req.body && req.body.label) || 'AI Agent'), prefix: raw.slice(0, 14) + '...', scope, hash: hashToken(raw), createdAt: new Date().toISOString(), lastUsedAt: null, revoked: false };
   state.tokens.unshift(stored);
   saveState();
   const { hash: _h, ...meta } = stored;
@@ -821,14 +870,20 @@ app.post('/api/deploy', (req, res) => {
   addAudit(actor, 'Sayt deploy qilindi', site.url);
   res.status(201).json({ ok: true, site, url: req.protocol + '://' + req.get('host') + site.url });
 });
-app.delete('/api/deploy/sites/:slug', requireAdmin, (req, res) => {
+app.get('/api/deploy/sites', (req, res) => {
+  if (!getAiActor(req, 'write')) return res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
+  res.json({ sites: state.sites });
+});
+app.delete('/api/deploy/sites/:slug', (req, res) => {
+  const actor = getAiActor(req, 'full');
+  if (!actor) return res.status(403).json({ error: 'Admin yoki deploy:full tokeni talab qilinadi.' });
   if (req.params.slug === 'nodedesk-monitor') {
     return res.status(400).json({ error: 'Asosiy monitoring saytini o‘chirib bo‘lmaydi.' });
   }
   const siteDir = resolveSafe(SITES_DIR, req.params.slug);
   if (siteDir) fs.rmSync(siteDir, { recursive: true, force: true });
   state.sites = state.sites.filter((s) => s.slug !== req.params.slug);
-  saveState();
+  addAudit(actor, 'Sayt o‘chirildi', req.params.slug);
   res.json({ ok: true });
 });
 app.use('/sites', (_req, res, next) => {
@@ -1172,16 +1227,19 @@ app.use('/apps/:slug', (req, res) => {
   }
 });
 
-app.get('/api/apps', requireAdmin, (_req, res) => {
+app.get('/api/apps', (req, res) => {
+  if (!getAiActor(req, 'write')) return res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
   res.json({ apps: state.apps.map(toPublicApp) });
 });
+app.get('/api/apps/:slug', (req, res) => {
+  if (!getAiActor(req, 'write')) return res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
+  const slug = String(req.params.slug || '').trim().toLowerCase();
+  const rec = state.apps.find((a) => a.slug === slug);
+  if (!rec) return res.status(404).json({ error: 'Ilova topilmadi.' });
+  res.json({ app: toPublicApp(rec) });
+});
 app.post('/api/apps', async (req, res) => {
-  const bearer = getBearer(req);
-  let actor = isAdmin(req) ? 'Administrator' : '';
-  if (!actor && bearer.startsWith('nd_live_')) {
-    const found = state.tokens.find((t) => !t.revoked && t.hash === hashToken(bearer));
-    if (found) { found.lastUsedAt = new Date().toISOString(); actor = 'AI Token (' + found.label + ')'; }
-  }
+  const actor = getAiActor(req, 'write');
   if (!actor) return res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
   try {
     const rec = await deployManagedApp(req.body || {}, actor);
@@ -1190,7 +1248,9 @@ app.post('/api/apps', async (req, res) => {
     res.status(400).json({ error: e && e.message ? String(e.message) : 'Deploy xatosi' });
   }
 });
-app.post('/api/apps/:slug/control', requireAdmin, async (req, res) => {
+app.post('/api/apps/:slug/control', async (req, res) => {
+  const actor = getAiActor(req, 'write');
+  if (!actor) return res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
   const slug = String(req.params.slug || '').trim().toLowerCase();
   const action = String((req.body && req.body.action) || '').trim().toLowerCase();
   const rec = state.apps.find((a) => a.slug === slug);
@@ -1206,13 +1266,15 @@ app.post('/api/apps/:slug/control', requireAdmin, async (req, res) => {
     } else {
       return res.status(400).json({ error: 'action faqat start, stop yoki restart bo‘lsin.' });
     }
-    addAudit('Administrator', 'Ilova boshqaruvi: ' + action, slug);
+    addAudit(actor, 'Ilova boshqaruvi: ' + action, slug);
     res.json({ ok: true, app: toPublicApp(rec) });
   } catch (e) {
     res.status(500).json({ error: e && e.message ? String(e.message) : 'Boshqaruv xatosi' });
   }
 });
-app.delete('/api/apps/:slug', requireAdmin, (req, res) => {
+app.delete('/api/apps/:slug', (req, res) => {
+  const actor = getAiActor(req, 'full');
+  if (!actor) return res.status(403).json({ error: 'Admin yoki deploy:full tokeni talab qilinadi.' });
   const slug = String(req.params.slug || '').trim().toLowerCase();
   stopAppProcess(slug);
   const appDir = resolveSafe(APPS_DIR, slug);
@@ -1220,7 +1282,7 @@ app.delete('/api/apps/:slug', requireAdmin, (req, res) => {
   state.apps = state.apps.filter((a) => a.slug !== slug);
   appLogs.delete(slug);
   saveState();
-  addAudit('Administrator', 'Ilova / bot o‘chirildi', slug);
+  addAudit(actor, 'Ilova / bot o‘chirildi', slug);
   res.json({ ok: true });
 });
 

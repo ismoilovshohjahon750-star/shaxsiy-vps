@@ -21,6 +21,7 @@ import {
 } from './server/security.ts';
 import { buildExeBundleFiles, generateExeBundleZip } from './server/bundleBuilder.ts';
 import {
+  buildLlmsTxt,
   classifyIpv4,
   evaluateAlertLevel,
   formatBytes,
@@ -589,18 +590,25 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-function getRelayActor(req: Request): string {
+function getAiActor(req: Request, requiredScope: 'write' | 'full' = 'write'): string {
   if (isAdminRequest(req)) return 'Administrator';
   const rawBearer = extractBearer(req);
   if (rawBearer.startsWith('nd_live_')) {
     const digest = hashToken(rawBearer);
     const matched = state.tokens.find((t) => !t.revoked && t.hash === digest);
     if (matched) {
+      if (requiredScope === 'full' && matched.scope !== 'deploy:full') {
+        return '';
+      }
       matched.lastUsedAt = new Date().toISOString();
       return `AI Token (${matched.label})`;
     }
   }
   return '';
+}
+
+function getRelayActor(req: Request): string {
+  return getAiActor(req, 'write');
 }
 
 function enqueueRelayJob(job: Omit<StoredRelayJob, 'id' | 'status' | 'createdAt' | 'pulledAt' | 'syncedAt' | 'localUrl' | 'error'>): StoredRelayJob {
@@ -640,6 +648,64 @@ async function start() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     next();
+  });
+
+  // Bearer-only CORS for AI Deploy & App APIs so external AI web sandboxes can call them (no cookies/credentials)
+  app.use((req, res, next) => {
+    const p = req.path;
+    const isAiApi =
+      p === '/api/deploy' ||
+      p === '/api/deploy/sites' ||
+      p.startsWith('/api/deploy/sites/') ||
+      p === '/api/apps' ||
+      p.startsWith('/api/apps/') ||
+      p === '/api/ai/manifest' ||
+      p === '/llms.txt';
+    if (isAiApi) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Max-Age', '600');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
+  // Public AI discovery endpoints (zero secrets exposed)
+  app.get('/llms.txt', (req, res) => {
+    const origin = `${req.protocol}://${req.get('host')}`;
+    res.type('text/plain; charset=utf-8').send(buildLlmsTxt(origin));
+  });
+
+  app.get('/api/ai/manifest', (req, res) => {
+    const origin = `${req.protocol}://${req.get('host')}`;
+    res.json({
+      name: 'NodeDesk AI Deploy API',
+      baseUrl: origin,
+      auth: { type: 'Bearer', header: 'Authorization: Bearer <nd_live_token>' },
+      scopes: {
+        'deploy:write': 'Deploy static sites and backend apps/bots, read status & logs, start/stop/restart',
+        'deploy:full': 'All deploy:write actions plus deleting sites and apps/bots',
+      },
+      endpoints: [
+        { method: 'GET', path: '/api/ai/manifest', auth: 'none', purpose: 'Machine-readable API schema' },
+        { method: 'GET', path: '/api/deploy/sites', auth: 'Bearer', purpose: 'List deployed static sites' },
+        { method: 'POST', path: '/api/deploy', auth: 'Bearer', purpose: 'Deploy static site (index.html required, max 25 files / 4 MB)' },
+        { method: 'DELETE', path: '/api/deploy/sites/:slug', auth: 'Bearer (deploy:full)', purpose: 'Delete a deployed static site' },
+        { method: 'GET', path: '/api/apps', auth: 'Bearer', purpose: 'List backend apps and bots (env values masked)' },
+        { method: 'GET', path: '/api/apps/:slug', auth: 'Bearer', purpose: 'Inspect single app/bot status and logs' },
+        { method: 'POST', path: '/api/apps', auth: 'Bearer', purpose: 'Deploy node-web, node-bot, python-web, or python-bot' },
+        { method: 'POST', path: '/api/apps/:slug/control', auth: 'Bearer', purpose: 'Send start, stop, or restart action' },
+        { method: 'DELETE', path: '/api/apps/:slug', auth: 'Bearer (deploy:full)', purpose: 'Delete an app or bot' },
+      ],
+      runtimes: ['node-web', 'node-bot', 'python-web', 'python-bot'],
+      maxStaticFiles: 25,
+      maxAppFiles: 40,
+      maxPayloadBytes: 4 * 1024 * 1024,
+    });
   });
 
   // ---- Auth routes ----
@@ -1093,7 +1159,21 @@ async function start() {
     });
   });
 
-  app.delete('/api/deploy/sites/:slug', requireAdmin, (req, res) => {
+  app.get('/api/deploy/sites', (req, res) => {
+    const actor = getAiActor(req, 'write');
+    if (!actor) {
+      res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi (Admin yoki nd_live_ AI tokeni).' });
+      return;
+    }
+    res.json({ sites: state.sites, primarySiteSlug: state.primarySiteSlug ?? null });
+  });
+
+  app.delete('/api/deploy/sites/:slug', (req, res) => {
+    const actor = getAiActor(req, 'full');
+    if (!actor) {
+      res.status(403).json({ error: 'O‘chirish uchun Admin yoki deploy:full huquqli nd_live_ tokeni kerak.' });
+      return;
+    }
     const slug = String(req.params.slug || '');
     if (!validateSlug(slug)) {
       res.status(400).json({ error: 'Noto‘g‘ri slug.' });
@@ -1125,14 +1205,34 @@ async function start() {
       files: [],
     });
     persistState();
-    addAudit('Administrator', 'Deploy qilingan sayt o‘chirildi', slug);
+    addAudit(actor, 'Deploy qilingan sayt o‘chirildi', slug);
     res.json({ ok: true });
   });
 
   // ---- Backend Web Apps & Node.js / Python Bots (Relay Queue — Never Executed on Cloud Host) ----
-  app.get('/api/apps', requireAdmin, (_req, res) => {
+  app.get('/api/apps', (req, res) => {
+    const actor = getAiActor(req, 'write');
+    if (!actor) {
+      res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi (Admin yoki nd_live_ AI tokeni).' });
+      return;
+    }
     const list = (state.apps ?? []).map(toPublicApp);
     res.json({ apps: list });
+  });
+
+  app.get('/api/apps/:slug', (req, res) => {
+    const actor = getAiActor(req, 'write');
+    if (!actor) {
+      res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi (Admin yoki nd_live_ AI tokeni).' });
+      return;
+    }
+    const slug = String(req.params.slug || '').trim().toLowerCase();
+    const found = (state.apps ?? []).find((a) => a.slug === slug);
+    if (!found) {
+      res.status(404).json({ error: 'Ilova yoki bot topilmadi.' });
+      return;
+    }
+    res.json({ app: toPublicApp(found) });
   });
 
   app.post('/api/apps', (req, res) => {
@@ -1294,7 +1394,12 @@ async function start() {
     });
   });
 
-  app.post('/api/apps/:slug/control', requireAdmin, (req, res) => {
+  app.post('/api/apps/:slug/control', (req, res) => {
+    const actor = getAiActor(req, 'write');
+    if (!actor) {
+      res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi (Admin yoki nd_live_ AI tokeni).' });
+      return;
+    }
     const slug = String(req.params.slug || '').trim().toLowerCase();
     const actionRaw = String(req.body?.action || '').trim().toLowerCase();
     if (!validateSlug(slug)) {
@@ -1324,11 +1429,16 @@ async function start() {
       filesCount: 0,
       files: [],
     });
-    addAudit('Administrator', `Ilova boshqaruvi: ${actionRaw}`, slug);
+    addAudit(actor, `Ilova boshqaruvi: ${actionRaw}`, slug);
     res.json({ ok: true, app: toPublicApp(targetApp), relayJobId: relayJob.id });
   });
 
-  app.delete('/api/apps/:slug', requireAdmin, (req, res) => {
+  app.delete('/api/apps/:slug', (req, res) => {
+    const actor = getAiActor(req, 'full');
+    if (!actor) {
+      res.status(403).json({ error: 'O‘chirish uchun Admin yoki deploy:full huquqli nd_live_ tokeni kerak.' });
+      return;
+    }
     const slug = String(req.params.slug || '').trim().toLowerCase();
     if (!validateSlug(slug)) {
       res.status(400).json({ error: 'Noto‘g‘ri slug.' });
@@ -1354,7 +1464,7 @@ async function start() {
       files: [],
     });
     persistState();
-    addAudit('Administrator', 'Backend ilova / bot o‘chirildi', slug);
+    addAudit(actor, 'Backend ilova / bot o‘chirildi', slug);
     res.json({ ok: true });
   });
 

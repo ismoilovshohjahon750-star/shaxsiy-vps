@@ -7,6 +7,7 @@ import {
   EyeOff,
   FileCode2,
   Globe,
+  KeyRound,
   Play,
   Plus,
   RefreshCw,
@@ -20,6 +21,7 @@ import { apiRequest } from './api';
 import {
   formatBytes,
   generateAiAppDeployPrompt,
+  generateUniversalAiPrompt,
   parseEnvText,
   sanitizeSlug,
 } from '../lib/serverLogic';
@@ -305,6 +307,9 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
   const [showEnv, setShowEnv] = useState(false);
   const [autoStart, setAutoStart] = useState(true);
   const [selectedLogsSlug, setSelectedLogsSlug] = useState<string | null>(null);
+  const [aiToken, setAiToken] = useState('');
+  const [creatingToken, setCreatingToken] = useState(false);
+  const [promptMode, setPromptMode] = useState<'runtime' | 'universal'>('universal');
 
   const fetchApps = useCallback(async () => {
     try {
@@ -430,10 +435,34 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
     }
   };
 
+  const handleCreateAiToken = async () => {
+    setCreatingToken(true);
+    setError('');
+    try {
+      const res = await apiRequest<{ plainToken: string }>('/api/deploy/tokens', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          label: `AI Deploy (${new Date().toLocaleDateString('uz-UZ')})`,
+          scope: 'deploy:write',
+        }),
+      });
+      setAiToken(res.plainToken);
+      onNotify('Yangi AI tokeni yaratildi va promptga joylandi.');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setCreatingToken(false);
+    }
+  };
+
   const aiPrompt = useMemo(() => {
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://vps.cloudbot.uz';
-    return generateAiAppDeployPrompt(origin, '<SIZNING_ND_LIVE_TOKENINGIZ>', runtime, sanitizeSlug(slug) || 'mening-botim');
-  }, [runtime, slug]);
+    const tok = aiToken || '<SIZNING_ND_LIVE_TOKENINGIZ>';
+    const s = sanitizeSlug(slug) || 'mening-botim';
+    return promptMode === 'universal'
+      ? generateUniversalAiPrompt(origin, tok, s)
+      : generateAiAppDeployPrompt(origin, tok, runtime, s);
+  }, [runtime, slug, aiToken, promptMode]);
 
   const copyPrompt = async () => {
     try {
@@ -853,18 +882,54 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
               Tashqi AI agent uchun API ko‘rsatma
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              AI Deploy bo‘limidan olingan <code className="font-mono">nd_live_...</code> tokeni bilan tashqi AI ham backend yoki bot joylay oladi.
+              AI ga quyidagi token va ko‘rsatmani bering — u sayt, Node.js/Python backend va botlarni deploy qilib, loglarini o‘qib, start/stop/restart bera oladi.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={copyPrompt}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-          >
-            <Copy className="w-3.5 h-3.5" />
-            Nusxalash
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setPromptMode('universal')}
+                className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                  promptMode === 'universal' ? 'bg-teal-700 text-white' : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Hammasi
+              </button>
+              <button
+                type="button"
+                onClick={() => setPromptMode('runtime')}
+                className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                  promptMode === 'runtime' ? 'bg-teal-700 text-white' : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Shu tur
+              </button>
+            </div>
+            <button
+              type="button"
+              disabled={creatingToken}
+              onClick={handleCreateAiToken}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-teal-700 hover:bg-teal-800 text-white disabled:opacity-50 cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              {creatingToken ? 'Yaratilmoqda...' : 'AI token yaratish'}
+            </button>
+            <button
+              type="button"
+              onClick={copyPrompt}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              Nusxalash
+            </button>
+          </div>
         </div>
+        {aiToken && (
+          <div className="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+            Yangi token yaratildi va quyidagi ko‘rsatmaga avtomatik joylandi (faqat bir marta ko‘rsatiladi — hozir nusxalab oling).
+          </div>
+        )}
         <pre className="p-3.5 rounded-lg bg-slate-950 text-slate-100 text-[11px] font-mono leading-relaxed overflow-x-auto whitespace-pre-wrap">
           {aiPrompt}
         </pre>
