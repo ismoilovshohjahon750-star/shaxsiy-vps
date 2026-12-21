@@ -290,6 +290,8 @@ const STATUS_META: Record<string, { label: string; dot: string; text: string }> 
 
 export function AppsView({ token, onNotify }: AppsViewProps) {
   const [apps, setApps] = useState<ManagedAppMeta[]>([]);
+  const [pcOnline, setPcOnline] = useState<boolean>(false);
+  const [failoverActiveCount, setFailoverActiveCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [busySlug, setBusySlug] = useState('');
@@ -306,6 +308,7 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
   const [envText, setEnvText] = useState(RUNTIME_PRESETS[3].envSample);
   const [showEnv, setShowEnv] = useState(false);
   const [autoStart, setAutoStart] = useState(true);
+  const [failoverEnabled, setFailoverEnabled] = useState(true);
   const [selectedLogsSlug, setSelectedLogsSlug] = useState<string | null>(null);
   const [aiToken, setAiToken] = useState('');
   const [creatingToken, setCreatingToken] = useState(false);
@@ -313,8 +316,14 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
 
   const fetchApps = useCallback(async () => {
     try {
-      const data = await apiRequest<{ apps: ManagedAppMeta[] }>('/api/apps', token);
+      const data = await apiRequest<{
+        apps: ManagedAppMeta[];
+        pcOnline?: boolean;
+        failoverActiveCount?: number;
+      }>('/api/apps', token);
       setApps(data.apps ?? []);
+      setPcOnline(Boolean(data.pcOnline));
+      setFailoverActiveCount(Number(data.failoverActiveCount || 0));
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -382,6 +391,7 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
             runtime,
             entry: entry.trim(),
             autoStart,
+            failoverEnabled,
             env,
             keepExistingEnv: Object.keys(env).length === 0,
             files,
@@ -412,6 +422,27 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
         restart: 'Qayta yuklash buyrug‘i yuborildi.',
       };
       onNotify(labels[action]);
+      await fetchApps();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusySlug('');
+    }
+  };
+
+  const handleToggleFailover = async (appSlug: string, nextValue: boolean) => {
+    setBusySlug(appSlug);
+    setError('');
+    try {
+      await apiRequest(`/api/apps/${appSlug}/failover`, token, {
+        method: 'PATCH',
+        body: JSON.stringify({ failoverEnabled: nextValue }),
+      });
+      onNotify(
+        nextValue
+          ? `${appSlug}: PC o‘chsa Renderda avto-zaxira yoqildi.`
+          : `${appSlug}: Render avto-zaxira o‘chirildi.`,
+      );
       await fetchApps();
     } catch (err) {
       setError((err as Error).message);
@@ -497,9 +528,23 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
         </button>
       </div>
 
-      {/* Security / execution architecture notice */}
-      <div className="rounded-lg border border-teal-200 dark:border-teal-900/60 bg-teal-50/70 dark:bg-teal-950/30 px-4 py-3 text-xs text-teal-900 dark:text-teal-200 leading-relaxed">
-        <strong>Xavfsiz ishlash modeli:</strong> Render / bulutli vositachi faqat fayllarni tekshirib navbatga qo‘yadi va begona kodni o‘zida ishga tushirmaydi. Barcha Node.js / Python jarayonlari faqat o‘zingizning Windows kompyuteringizdagi <code className="font-mono">NodeDesk-Server.exe</code> ichida (<code className="font-mono">shell: false</code>) ishlaydi. Maxfiy kalitlar (<code className="font-mono">BOT_TOKEN</code> va h.k.) brauzerga qaytarilmaydi.
+      {/* Failover & execution status notice */}
+      <div
+        className={`rounded-lg border px-4 py-3 text-xs leading-relaxed ${
+          pcOnline
+            ? 'border-teal-200 dark:border-teal-900/60 bg-teal-50/70 dark:bg-teal-950/30 text-teal-900 dark:text-teal-200'
+            : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
+        }`}
+      >
+        {pcOnline ? (
+          <>
+            <strong>Asosiy rejim (Shaxsiy PC onlayn):</strong> Barcha ilova va botlar o‘zingizning Windows kompyuteringizda (<code className="font-mono">shell: false</code>) ishlayapti. Agar kompyuteringiz o‘chib qolsa yoki tarmoqdan uzilsa, Render zaxira serveri zaxirasi yoqilgan ilovalarni avtomatik o‘zida ishga tushiradi.
+          </>
+        ) : (
+          <>
+            <strong>Render Avto-zaxira (PC oflayn):</strong> Windows PC bilan aloqa yo‘q — zaxirasi yoqilgan ilova va botlar hozir avtomatik tarzda Render serverida ishga tushiriladi{failoverActiveCount > 0 ? ` (${failoverActiveCount} ta faol)` : ''}. Kompyuteringiz qayta yonganda Render zaxira jarayonini to‘xtatib, boshqaruvni PC ga qaytaradi (dublikat bot polling bo‘lmaydi).
+          </>
+        )}
       </div>
 
       {error && (
@@ -553,12 +598,21 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
                         <span className={`w-2 h-2 rounded-full ${st.dot}`} />
                         {st.label}
                       </span>
+                      {item.activeHost === 'render-cloud' ? (
+                        <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                          Render zaxira
+                        </span>
+                      ) : item.activeHost === 'pc-agent' ? (
+                        <span className="text-[11px] font-medium text-teal-700 dark:text-teal-400">
+                          Shaxsiy PC
+                        </span>
+                      ) : null}
                     </div>
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
                       <span className="font-mono">{item.slug}</span>
                       <span>Entry: <code className="font-mono">{item.entry}</code></span>
                       <span>{item.filesCount} fayl · {formatBytes(item.totalBytes)}</span>
-                      {item.port && <span>PC port: {item.port}</span>}
+                      {item.port && <span>Port: {item.port}</span>}
                       {item.envKeys.length > 0 && <span>Env: {item.envKeys.length} kalit</span>}
                     </div>
                     {item.lastError && (
@@ -569,6 +623,19 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleToggleFailover(item.slug, item.failoverEnabled === false)}
+                      title="PC o‘chib qolsa Render serverida avtomatik ishga tushirish"
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border disabled:opacity-50 cursor-pointer ${
+                        item.failoverEnabled !== false
+                          ? 'border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300 bg-teal-50/50 dark:bg-teal-950/30'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {item.failoverEnabled !== false ? 'Zaxira: Yoqilgan' : 'Zaxira: O‘chirilgan'}
+                    </button>
                     <button
                       type="button"
                       disabled={isBusy}
@@ -853,15 +920,26 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
         </div>
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-          <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoStart}
-              onChange={(e) => setAutoStart(e.target.checked)}
-              className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
-            />
-            PC ga yetib borgach avtomatik ishga tushirish
-          </label>
+          <div className="flex flex-col gap-1.5">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoStart}
+                onChange={(e) => setAutoStart(e.target.checked)}
+                className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+              Joylangach avtomatik ishga tushirish
+            </label>
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={failoverEnabled}
+                onChange={(e) => setFailoverEnabled(e.target.checked)}
+                className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+              PC o‘chsa Renderda avtomatik ishga tushsin (Avto-zaxira)
+            </label>
+          </div>
           <button
             type="button"
             disabled={submitting}

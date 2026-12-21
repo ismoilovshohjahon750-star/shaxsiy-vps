@@ -13,13 +13,15 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
 
+RUN apk add --no-cache python3 py3-pip
+
 COPY package*.json ./
 RUN npm install --omit=dev
 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/dist-server ./dist-server
 
-RUN mkdir -p /app/.data/sites && chown -R node:node /app
+RUN mkdir -p /app/.data/sites /app/.data/apps && chown -R node:node /app
 USER node
 
 EXPOSE 3000

@@ -243,6 +243,9 @@ export interface ManagedAppMeta {
   files: string[];
   envKeys: string[];
   autoStart: boolean;
+  failoverEnabled?: boolean;
+  activeHost?: 'pc-agent' | 'render-cloud' | null;
+  manuallyStopped?: boolean;
   status: AppRunState;
   lastError: string | null;
   deployedBy: string;

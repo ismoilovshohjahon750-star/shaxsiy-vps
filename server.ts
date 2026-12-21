@@ -1,8 +1,10 @@
 import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
@@ -80,6 +82,9 @@ interface StoredRelayJob extends RelayJobMeta {
 
 interface StoredManagedApp extends ManagedAppMeta {
   env: Record<string, string>;
+  failoverEnabled?: boolean;
+  activeHost?: 'pc-agent' | 'render-cloud' | null;
+  manuallyStopped?: boolean;
 }
 
 const BLOCKED_ENV_KEYS = new Set([
@@ -105,6 +110,9 @@ function toPublicApp(app: StoredManagedApp): ManagedAppMeta {
   const { env: _env, ...meta } = app;
   return {
     ...meta,
+    failoverEnabled: app.failoverEnabled !== false,
+    activeHost: app.activeHost ?? null,
+    manuallyStopped: Boolean(app.manuallyStopped),
     envKeys: Object.keys(app.env || {}),
   };
 }
@@ -629,6 +637,357 @@ function enqueueRelayJob(job: Omit<StoredRelayJob, 'id' | 'status' | 'createdAt'
   return created;
 }
 
+function isPcAgentOnline(): boolean {
+  const agent = state.relayAgent;
+  if (!agent || !agent.lastSeenAt) return false;
+  return Date.now() - new Date(agent.lastSeenAt).getTime() < 25000;
+}
+
+// ---- Render Cloud Failover Runner (activates automatically when PC is offline/turned off) ----
+const cloudAppProcs = new Map<string, ChildProcess>();
+const cloudAppLogs = new Map<string, string[]>();
+const cloudFailoverCooldown = new Map<string, { failures: number; retryAt: number }>();
+
+function pushCloudAppLog(slug: string, streamName: string, chunk: string): void {
+  const app = (state.apps ?? []).find((a) => a.slug === slug);
+  const list = cloudAppLogs.get(slug) ?? [...(app?.logs ?? [])];
+  const text = String(chunk || '').replace(/\r/g, '');
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    const stamp = new Date().toLocaleTimeString('uz-UZ', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    list.push(`[${stamp} cloud:${streamName}] ${line.slice(0, 360)}`);
+  }
+  while (list.length > 120) list.shift();
+  cloudAppLogs.set(slug, list);
+  if (app) {
+    app.logs = list.slice(-120);
+  }
+}
+
+function allocateCloudPort(slug: string): number {
+  const existing = (state.apps ?? []).find((a) => a.slug === slug);
+  if (existing?.port && existing.port >= 4200 && existing.port <= 4999) {
+    return existing.port;
+  }
+  const used = new Set((state.apps ?? []).map((a) => a.port).filter(Boolean));
+  for (let p = 4200; p <= 4999; p += 1) {
+    if (!used.has(p)) return p;
+  }
+  return 4200;
+}
+
+let cachedCloudPython: { cmd: string; prefix: string[] } | null | undefined;
+function detectCloudPython(): { cmd: string; prefix: string[] } | null {
+  if (cachedCloudPython !== undefined) return cachedCloudPython;
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          { cmd: 'python', prefix: [] },
+          { cmd: 'py', prefix: ['-3'] },
+          { cmd: 'python3', prefix: [] },
+        ]
+      : [
+          { cmd: 'python3', prefix: [] },
+          { cmd: 'python', prefix: [] },
+        ];
+  for (const c of candidates) {
+    try {
+      const res = spawnSync(c.cmd, [...c.prefix, '--version'], {
+        shell: false,
+        timeout: 2500,
+        windowsHide: true,
+      });
+      if (res.status === 0) {
+        cachedCloudPython = c;
+        return c;
+      }
+    } catch {
+      // ignore missing binary
+    }
+  }
+  cachedCloudPython = null;
+  return null;
+}
+
+function runCloudCommandSafe(
+  cmd: string,
+  args: string[],
+  cwd: string,
+  slug: string,
+  label: string,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    pushCloudAppLog(slug, 'sys', `${label} boshlandi...`);
+    let child: ChildProcess;
+    try {
+      child = spawn(cmd, args, {
+        shell: false,
+        cwd,
+        windowsHide: true,
+        env: { ...process.env, PYTHONUNBUFFERED: '1' },
+      });
+    } catch (e) {
+      pushCloudAppLog(slug, 'err', String((e as Error)?.message || e));
+      resolve(false);
+      return;
+    }
+    child.stdout?.on('data', (d) => pushCloudAppLog(slug, 'out', d.toString('utf8')));
+    child.stderr?.on('data', (d) => pushCloudAppLog(slug, 'err', d.toString('utf8')));
+    child.on('error', (e) => {
+      pushCloudAppLog(slug, 'err', String(e.message || e));
+      resolve(false);
+    });
+    child.on('close', (code) => {
+      pushCloudAppLog(slug, 'sys', `${label} tugadi (kod: ${code}).`);
+      resolve(code === 0);
+    });
+  });
+}
+
+function stopCloudAppProcess(slug: string, markStopped = true): void {
+  const existing = cloudAppProcs.get(slug);
+  if (existing && !existing.killed) {
+    try {
+      existing.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    cloudAppProcs.delete(slug);
+  }
+  const app = (state.apps ?? []).find((a) => a.slug === slug);
+  if (app && markStopped) {
+    app.status = 'stopped';
+    if (app.activeHost === 'render-cloud') app.activeHost = null;
+    app.updatedAt = new Date().toISOString();
+    persistState();
+  }
+}
+
+async function startCloudAppProcess(slug: string, installDeps = false): Promise<StoredManagedApp> {
+  const rec = (state.apps ?? []).find((a) => a.slug === slug);
+  if (!rec) throw new Error(`Ilova topilmadi: ${slug}`);
+  const appDir = resolveSafeChildPath(APPS_DIR, slug);
+  if (!appDir || !fs.existsSync(appDir)) throw new Error('Ilova katalogi topilmadi.');
+  const entryTarget = resolveSafeChildPath(appDir, rec.entry);
+  if (!entryTarget || !fs.existsSync(entryTarget)) throw new Error(`Entry fayli topilmadi: ${rec.entry}`);
+
+  stopCloudAppProcess(slug, false);
+  const isPython = rec.runtime.startsWith('python');
+  const isWeb = rec.runtime.endsWith('web');
+  if (isWeb) {
+    rec.port = allocateCloudPort(slug);
+    rec.url = `/apps/${slug}/`;
+  } else {
+    rec.port = null;
+    rec.url = null;
+  }
+
+  let execCmd = process.execPath;
+  let execArgs = [rec.entry];
+  if (isPython) {
+    const py = detectCloudPython();
+    if (!py) {
+      rec.status = 'error';
+      rec.activeHost = 'render-cloud';
+      rec.lastError = 'Render serverda Python 3 topilmadi.';
+      pushCloudAppLog(slug, 'err', rec.lastError);
+      persistState();
+      return rec;
+    }
+    execCmd = py.cmd;
+    execArgs = [...py.prefix, rec.entry];
+    if (installDeps) {
+      const reqPath = path.join(appDir, 'requirements.txt');
+      if (fs.existsSync(reqPath)) {
+        const lines = fs
+          .readFileSync(reqPath, 'utf8')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith('#'));
+        if (lines.length > 0) {
+          await runCloudCommandSafe(
+            py.cmd,
+            [...py.prefix, '-m', 'pip', 'install', '--no-cache-dir', '-r', 'requirements.txt'],
+            appDir,
+            slug,
+            'pip install',
+          );
+        }
+      }
+    }
+  } else if (installDeps) {
+    const pkgPath = path.join(appDir, 'package.json');
+    if (fs.existsSync(pkgPath) && !fs.existsSync(path.join(appDir, 'node_modules'))) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { dependencies?: Record<string, string> };
+        if (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) {
+          const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+          await runCloudCommandSafe(
+            npmCmd,
+            ['install', '--omit=dev', '--no-audit', '--no-fund'],
+            appDir,
+            slug,
+            'npm install',
+          );
+        }
+      } catch {
+        // ignore invalid package.json
+      }
+    }
+  }
+
+  const safeEnv: NodeJS.ProcessEnv = { ...process.env, PYTHONUNBUFFERED: '1' };
+  for (const [k, v] of Object.entries(rec.env || {})) {
+    if (validateEnvKey(k) && !BLOCKED_ENV_KEYS.has(k)) {
+      safeEnv[k] = String(v);
+    }
+  }
+  if (isWeb && rec.port) {
+    safeEnv.PORT = String(rec.port);
+    safeEnv.HOST = '127.0.0.1';
+  }
+
+  const startedAt = Date.now();
+  let child: ChildProcess;
+  try {
+    child = spawn(execCmd, execArgs, {
+      shell: false,
+      cwd: appDir,
+      env: safeEnv,
+      windowsHide: true,
+    });
+  } catch (e) {
+    rec.status = 'error';
+    rec.activeHost = 'render-cloud';
+    rec.lastError = String((e as Error)?.message || e).slice(0, 220);
+    pushCloudAppLog(slug, 'err', rec.lastError);
+    persistState();
+    return rec;
+  }
+
+  cloudAppProcs.set(slug, child);
+  rec.status = 'running';
+  rec.activeHost = 'render-cloud';
+  rec.lastError = null;
+  rec.updatedAt = new Date().toISOString();
+  pushCloudAppLog(
+    slug,
+    'sys',
+    `Render zaxira serverida ishga tushdi (${rec.runtime}${rec.port ? `, port ${rec.port}` : ''})`,
+  );
+  persistState();
+
+  child.stdout?.on('data', (d) => pushCloudAppLog(slug, 'out', d.toString('utf8')));
+  child.stderr?.on('data', (d) => pushCloudAppLog(slug, 'err', d.toString('utf8')));
+  child.on('error', (err) => {
+    if (cloudAppProcs.get(slug) === child) cloudAppProcs.delete(slug);
+    rec.status = 'error';
+    rec.lastError = String(err.message || err).slice(0, 220);
+    pushCloudAppLog(slug, 'err', rec.lastError);
+    persistState();
+  });
+  child.on('exit', (code) => {
+    if (cloudAppProcs.get(slug) === child) {
+      cloudAppProcs.delete(slug);
+      const ranMs = Date.now() - startedAt;
+      if (code !== 0) {
+        const prevFail = cloudFailoverCooldown.get(slug) ?? { failures: 0, retryAt: 0 };
+        const failures = ranMs < 10000 ? prevFail.failures + 1 : 1;
+        const backoffMs = Math.min(300000, failures * 15000);
+        cloudFailoverCooldown.set(slug, { failures, retryAt: Date.now() + backoffMs });
+        rec.status = 'error';
+        rec.lastError = `Render zaxira jarayoni xato bilan to‘xtadi (kod: ${code})`;
+      } else {
+        rec.status = 'stopped';
+        if (rec.activeHost === 'render-cloud') rec.activeHost = null;
+      }
+      pushCloudAppLog(slug, 'sys', `To‘xtadi (kod: ${code})`);
+      rec.updatedAt = new Date().toISOString();
+      persistState();
+    }
+  });
+  return rec;
+}
+
+let failoverCheckBusy = false;
+async function reconcileCloudFailover(): Promise<void> {
+  if (failoverCheckBusy) return;
+  failoverCheckBusy = true;
+  try {
+    const pcOnline = isPcAgentOnline();
+    const list = state.apps ?? [];
+    const now = Date.now();
+
+    if (!pcOnline) {
+      for (const app of list) {
+        if (app.activeHost === 'pc-agent') {
+          app.activeHost = null;
+        }
+        if (app.failoverEnabled === false || !app.autoStart || app.manuallyStopped) {
+          continue;
+        }
+        if (cloudAppProcs.has(app.slug)) {
+          continue;
+        }
+        const cool = cloudFailoverCooldown.get(app.slug);
+        if (cool && (cool.failures >= 3 || now < cool.retryAt)) {
+          continue;
+        }
+        const appDir = resolveSafeChildPath(APPS_DIR, app.slug);
+        if (!appDir || !fs.existsSync(path.join(appDir, app.entry))) {
+          continue;
+        }
+        await startCloudAppProcess(app.slug, true);
+        addAudit('Failover', 'PC oflayn — ilova Render zaxira serveriga o‘tkazildi', app.slug);
+      }
+    } else {
+      // PC is online: stop cloud fallback copies so PC agent owns execution without duplicate bot polling
+      for (const [slug] of cloudAppProcs.entries()) {
+        stopCloudAppProcess(slug, false);
+        const app = list.find((a) => a.slug === slug);
+        if (app) {
+          app.activeHost = 'pc-agent';
+          app.updatedAt = new Date().toISOString();
+        }
+        addAudit('Failover', 'PC qayta ulandi — boshqaruv PC agentga qaytarildi', slug);
+      }
+    }
+  } finally {
+    failoverCheckBusy = false;
+  }
+}
+
+setInterval(() => {
+  reconcileCloudFailover().catch(() => undefined);
+}, 5000).unref();
+setTimeout(() => {
+  reconcileCloudFailover().catch(() => undefined);
+}, 3000).unref();
+
+function cleanupCloudFailoverProcs(): void {
+  for (const [slug, child] of cloudAppProcs.entries()) {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    cloudAppProcs.delete(slug);
+  }
+}
+process.on('SIGTERM', () => {
+  cleanupCloudFailoverProcs();
+  process.exit(0);
+});
+process.on('SIGINT', () => {
+  cleanupCloudFailoverProcs();
+  process.exit(0);
+});
+process.on('exit', cleanupCloudFailoverProcs);
+
 function allocateNextVpnIp(): string {
   const used = new Set(state.vpnPeers.map((p) => p.assignedIp));
   for (let host = 2; host < 254; host += 1) {
@@ -663,7 +1022,7 @@ async function start() {
       p === '/llms.txt';
     if (isAiApi) {
       res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
       res.setHeader('Access-Control-Max-Age', '600');
       if (req.method === 'OPTIONS') {
@@ -699,6 +1058,7 @@ async function start() {
         { method: 'GET', path: '/api/apps/:slug', auth: 'Bearer', purpose: 'Inspect single app/bot status and logs' },
         { method: 'POST', path: '/api/apps', auth: 'Bearer', purpose: 'Deploy node-web, node-bot, python-web, or python-bot' },
         { method: 'POST', path: '/api/apps/:slug/control', auth: 'Bearer', purpose: 'Send start, stop, or restart action' },
+        { method: 'PATCH', path: '/api/apps/:slug/failover', auth: 'Bearer', purpose: 'Enable or disable automatic Render cloud failover when PC is offline' },
         { method: 'DELETE', path: '/api/apps/:slug', auth: 'Bearer (deploy:full)', purpose: 'Delete an app or bot' },
       ],
       runtimes: ['node-web', 'node-bot', 'python-web', 'python-bot'],
@@ -1209,7 +1569,7 @@ async function start() {
     res.json({ ok: true });
   });
 
-  // ---- Backend Web Apps & Node.js / Python Bots (Relay Queue — Never Executed on Cloud Host) ----
+  // ---- Backend Web Apps & Node.js / Python Bots (PC Primary + Automatic Render Failover) ----
   app.get('/api/apps', (req, res) => {
     const actor = getAiActor(req, 'write');
     if (!actor) {
@@ -1217,7 +1577,9 @@ async function start() {
       return;
     }
     const list = (state.apps ?? []).map(toPublicApp);
-    res.json({ apps: list });
+    const pcOnline = isPcAgentOnline();
+    const failoverActiveCount = list.filter((a) => a.activeHost === 'render-cloud' && a.status === 'running').length;
+    res.json({ apps: list, pcOnline, failoverActiveCount });
   });
 
   app.get('/api/apps/:slug', (req, res) => {
@@ -1232,10 +1594,10 @@ async function start() {
       res.status(404).json({ error: 'Ilova yoki bot topilmadi.' });
       return;
     }
-    res.json({ app: toPublicApp(found) });
+    res.json({ app: toPublicApp(found), pcOnline: isPcAgentOnline() });
   });
 
-  app.post('/api/apps', (req, res) => {
+  app.post('/api/apps', async (req, res) => {
     const actor = getRelayActor(req);
     if (!actor) {
       res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi (Admin yoki nd_live_ AI tokeni).' });
@@ -1248,6 +1610,7 @@ async function start() {
     const runtimeRaw = String(req.body?.runtime || '').trim();
     const entry = String(req.body?.entry || '').trim().replace(/\\/g, '/');
     const autoStart = req.body?.autoStart !== false;
+    const failoverEnabled = req.body?.failoverEnabled !== false;
     const keepExistingEnv = req.body?.keepExistingEnv === true;
     const files = req.body?.files;
 
@@ -1325,7 +1688,8 @@ async function start() {
       }
     }
 
-    // Store validated files inside .data/apps/<slug>/ — NEVER execute untrusted code on the cloud relay
+    stopCloudAppProcess(slug, false);
+    cloudFailoverCooldown.delete(slug);
     fs.rmSync(appDir, { recursive: true, force: true });
     fs.mkdirSync(appDir, { recursive: true });
     for (const file of sanitizedFiles) {
@@ -1355,6 +1719,9 @@ async function start() {
       envKeys: Object.keys(nextEnv),
       env: nextEnv,
       autoStart,
+      failoverEnabled,
+      activeHost: null,
+      manuallyStopped: !autoStart,
       status: 'queued',
       lastError: null,
       deployedBy: actor,
@@ -1385,16 +1752,29 @@ async function start() {
       files: sanitizedFiles.map((f) => ({ path: f.relPath, content: f.content })),
     });
 
+    const pcOnline = isPcAgentOnline();
+    if (!pcOnline && autoStart && failoverEnabled) {
+      await startCloudAppProcess(slug, true);
+      addAudit(actor, `${runtimeRaw} PC oflayn bo‘lgani uchun Renderda ishga tushirildi`, slug);
+      res.status(201).json({
+        ok: true,
+        app: toPublicApp(storedApp),
+        relayJobId: relayJob.id,
+        note: 'PC oflayn: ilova hozir Render zaxira serverida ishga tushirildi. PC ulanganda avtomatik PC ga o‘tadi.',
+      });
+      return;
+    }
+
     addAudit(actor, `${runtimeRaw} ilova deploy navbatiga qo‘yildi`, slug);
     res.status(201).json({
       ok: true,
       app: toPublicApp(storedApp),
       relayJobId: relayJob.id,
-      note: 'Ilova xavfsiz navbatga qo‘yildi va ulangan Windows PC agentda ishga tushiriladi.',
+      note: 'Ilova PC agentga yuborildi (PC o‘chsa Render avtomatik zaxiraga oladi).',
     });
   });
 
-  app.post('/api/apps/:slug/control', (req, res) => {
+  app.post('/api/apps/:slug/control', async (req, res) => {
     const actor = getAiActor(req, 'write');
     if (!actor) {
       res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi (Admin yoki nd_live_ AI tokeni).' });
@@ -1416,6 +1796,34 @@ async function start() {
       return;
     }
 
+    targetApp.manuallyStopped = actionRaw === 'stop';
+    if (actionRaw !== 'stop') {
+      cloudFailoverCooldown.delete(slug);
+    }
+
+    const pcOnline = isPcAgentOnline();
+    if (!pcOnline) {
+      try {
+        if (actionRaw === 'stop') {
+          stopCloudAppProcess(slug, true);
+        } else if (actionRaw === 'start') {
+          await startCloudAppProcess(slug, true);
+        } else {
+          targetApp.restarts = (targetApp.restarts || 0) + 1;
+          await startCloudAppProcess(slug, true);
+        }
+        addAudit(actor, `Render zaxira boshqaruvi: ${actionRaw}`, slug);
+        res.json({ ok: true, app: toPublicApp(targetApp), host: 'render-cloud' });
+        return;
+      } catch (e) {
+        res.status(500).json({ error: (e as Error)?.message || 'Renderda boshqaruv xatosi' });
+        return;
+      }
+    }
+
+    if (actionRaw === 'stop') {
+      stopCloudAppProcess(slug, false);
+    }
     targetApp.status = 'queued';
     targetApp.updatedAt = new Date().toISOString();
     const relayJob = enqueueRelayJob({
@@ -1433,6 +1841,34 @@ async function start() {
     res.json({ ok: true, app: toPublicApp(targetApp), relayJobId: relayJob.id });
   });
 
+  app.patch('/api/apps/:slug/failover', async (req, res) => {
+    const actor = getAiActor(req, 'write');
+    if (!actor) {
+      res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
+      return;
+    }
+    const slug = String(req.params.slug || '').trim().toLowerCase();
+    const targetApp = (state.apps ?? []).find((a) => a.slug === slug);
+    if (!targetApp) {
+      res.status(404).json({ error: 'Ilova yoki bot topilmadi.' });
+      return;
+    }
+    const nextEnabled = typeof req.body?.enabled === 'boolean'
+      ? req.body.enabled
+      : targetApp.failoverEnabled === false;
+    targetApp.failoverEnabled = nextEnabled;
+    targetApp.updatedAt = new Date().toISOString();
+    if (!nextEnabled) {
+      stopCloudAppProcess(slug, targetApp.activeHost === 'render-cloud');
+    } else if (!isPcAgentOnline() && targetApp.autoStart && !targetApp.manuallyStopped) {
+      cloudFailoverCooldown.delete(slug);
+      await startCloudAppProcess(slug, true);
+    }
+    persistState();
+    addAudit(actor, nextEnabled ? 'Render zaxira (failover) yoqildi' : 'Render zaxira (failover) o‘chirildi', slug);
+    res.json({ ok: true, app: toPublicApp(targetApp) });
+  });
+
   app.delete('/api/apps/:slug', (req, res) => {
     const actor = getAiActor(req, 'full');
     if (!actor) {
@@ -1444,6 +1880,9 @@ async function start() {
       res.status(400).json({ error: 'Noto‘g‘ri slug.' });
       return;
     }
+    stopCloudAppProcess(slug, false);
+    cloudAppLogs.delete(slug);
+    cloudFailoverCooldown.delete(slug);
     const list = state.apps ?? [];
     const idx = list.findIndex((a) => a.slug === slug);
     if (idx === -1) {
@@ -1549,17 +1988,24 @@ async function start() {
 
     // Ingest live managed apps/bots status & rolling logs reported by the Windows PC agent
     const rawAppsStatus = Array.isArray(req.body?.appsStatus) ? req.body.appsStatus : [];
-    if (rawAppsStatus.length > 0 && Array.isArray(state.apps)) {
+    const reportedSlugs = new Set<string>();
+    if (Array.isArray(state.apps)) {
       const validStatuses = new Set<AppRunState>(['running', 'stopped', 'error', 'queued', 'synced']);
       const nowIso = new Date().toISOString();
       for (const report of rawAppsStatus.slice(0, 50)) {
         const slug = String(report?.slug || '').trim().toLowerCase();
         if (!slug) continue;
+        reportedSlugs.add(slug);
         const matched = state.apps.find((a) => a.slug === slug);
         if (!matched) continue;
         const reportedStatus = String(report?.status || '').trim() as AppRunState;
         if (validStatuses.has(reportedStatus)) {
           matched.status = reportedStatus;
+        }
+        matched.activeHost = 'pc-agent';
+        if (cloudAppProcs.has(slug)) {
+          stopCloudAppProcess(slug, false);
+          addAudit('Failover', 'PC agent boshqaruvni qayta oldi', slug);
         }
         const rawPort = Number(report?.port);
         if (Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535) {
@@ -1576,10 +2022,65 @@ async function start() {
         }
         matched.updatedAt = nowIso;
       }
+
+      // If an app exists on Render (e.g. deployed while PC was off) and PC hasn't received it yet, auto-queue sync
+      for (const app of state.apps) {
+        if (reportedSlugs.has(app.slug)) continue;
+        if (cloudAppProcs.has(app.slug)) {
+          stopCloudAppProcess(app.slug, false);
+        }
+        const hasPendingJob = (state.relayJobs ?? []).some(
+          (j) =>
+            j.slug === app.slug &&
+            (j.type === 'app-deploy' || j.type === 'app-delete') &&
+            (j.status === 'pending' || j.status === 'syncing'),
+        );
+        if (!hasPendingJob) {
+          const appDir = resolveSafeChildPath(APPS_DIR, app.slug);
+          if (appDir && fs.existsSync(appDir)) {
+            const syncFiles: Array<{ path: string; content: string }> = [];
+            for (const rel of app.files) {
+              const t = resolveSafeChildPath(appDir, rel);
+              if (t && fs.existsSync(t)) {
+                syncFiles.push({ path: rel, content: fs.readFileSync(t, 'utf8') });
+              }
+            }
+            if (syncFiles.length > 0) {
+              enqueueRelayJob({
+                type: 'app-deploy',
+                slug: app.slug,
+                title: app.title,
+                description: app.description,
+                runtime: app.runtime,
+                entry: app.entry,
+                autoStart: app.autoStart && !app.manuallyStopped,
+                env: app.env,
+                filesCount: syncFiles.length,
+                files: syncFiles,
+              });
+            }
+          }
+        }
+      }
     }
 
     persistState();
     res.json({ ok: true, serverTime: state.relayAgent.lastSeenAt });
+  });
+
+  app.post('/api/relay/offline', (req, res) => {
+    const actor = getRelayActor(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
+      return;
+    }
+    if (state.relayAgent) {
+      state.relayAgent.lastSeenAt = new Date(0).toISOString();
+    }
+    persistState();
+    addAudit(actor, 'PC agent oflayn bo‘ldi — Render failover tekshirilmoqda', state.relayAgent?.hostname || 'pc-server');
+    reconcileCloudFailover().catch(() => undefined);
+    res.json({ ok: true });
   });
 
   app.get('/api/relay/pull', (req, res) => {
@@ -1657,6 +2158,7 @@ async function start() {
         } else if (matchedApp.status === 'queued') {
           matchedApp.status = 'synced';
         }
+        matchedApp.activeHost = 'pc-agent';
         matchedApp.updatedAt = new Date().toISOString();
       }
     }
@@ -1675,6 +2177,67 @@ async function start() {
     state.relayJobs = state.relayJobs.filter((j) => j.id !== req.params.id);
     persistState();
     res.json({ ok: true });
+  });
+
+  // Reverse proxy for running backend web apps (/apps/:slug/*) on Render failover
+  app.use('/apps/:slug', (req, res) => {
+    const slug = String(req.params.slug || '').trim().toLowerCase();
+    const rec = (state.apps ?? []).find((a) => a.slug === slug);
+    if (!rec || !rec.runtime.endsWith('web')) {
+      res.status(404).send('Backend sayt topilmadi.');
+      return;
+    }
+    if (cloudAppProcs.has(slug) && rec.port && rec.status === 'running') {
+      const targetPath = req.url || '/';
+      const proxyReq = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: rec.port,
+          path: targetPath,
+          method: req.method,
+          headers: {
+            ...req.headers,
+            host: `127.0.0.1:${rec.port}`,
+            'x-forwarded-prefix': `/apps/${slug}`,
+          },
+          timeout: 15000,
+        },
+        (proxyRes) => {
+          res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+          proxyRes.pipe(res, { end: true });
+        },
+      );
+      proxyReq.on('error', () => {
+        if (!res.headersSent) {
+          res.status(502).send(`Render backend jarayoni javob bermadi (127.0.0.1:${rec.port}).`);
+        }
+      });
+      if (
+        req.body &&
+        Object.keys(req.body).length > 0 &&
+        req.headers['content-type']?.includes('application/json')
+      ) {
+        const raw = JSON.stringify(req.body);
+        proxyReq.setHeader('content-length', Buffer.byteLength(raw));
+        proxyReq.write(raw);
+        proxyReq.end();
+      } else {
+        req.pipe(proxyReq, { end: true });
+      }
+      return;
+    }
+
+    if (isPcAgentOnline() && rec.activeHost === 'pc-agent') {
+      const pcLocal = state.relayAgent?.localUrl || 'http://127.0.0.1:4080';
+      res
+        .status(503)
+        .send(
+          `Bu backend hozir shaxsiy PC agentda ishlamoqda (${pcLocal}/apps/${slug}/). PC o‘chirilganda Render avtomatik zaxira rejimiga o‘tadi.`,
+        );
+      return;
+    }
+
+    res.status(502).send('Backend ilova hozir to‘xtatilgan yoki zaxira ishga tushmoqda.');
   });
 
   // Serve deployed static sites inside strict CSP sandbox so deployed code cannot access admin console origin

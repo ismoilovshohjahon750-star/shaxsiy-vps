@@ -98,6 +98,8 @@ test('build-exe.bat creates Desktop icon, avoids AppData EPERM and cmd.exe synta
   assert.ok(agentFile.content.includes('/api/deploy/sites'));
   assert.ok(agentFile.content.includes('getAiActor'));
   assert.ok(agentFile.content.includes('deploy:full'));
+  assert.ok(agentFile.content.includes('/api/relay/offline'));
+  assert.ok(agentFile.content.includes('notifyRelayOffline'));
 
   const electronFile = files.find((f) => f.path === 'electron/main.js');
   assert.ok(electronFile);

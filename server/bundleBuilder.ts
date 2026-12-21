@@ -1387,9 +1387,22 @@ app.post('/api/relay/config', requireAdmin, (req, res) => {
   addAudit('Administrator', 'Monitor Relay ulanishi saqlandi', relayUrl);
   res.json({ ok: true, configured: true, relayUrl, tokenPrefix: token.slice(0, 14) + '...' });
 });
+async function notifyRelayOffline(eff) {
+  if (!eff) return;
+  try {
+    await fetch(eff.relayUrl + '/api/relay/offline', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + eff.token, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(1500),
+      body: JSON.stringify({ reason: 'pc-shutdown' }),
+    });
+  } catch {}
+}
 app.delete('/api/relay/config', requireAdmin, (_req, res) => {
+  const prev = getEffectiveRelay();
   relayConfig = { relayUrl: '', token: '', lastSyncAt: null, lastError: null };
   writeJson(RELAY_FILE, relayConfig);
+  if (prev) notifyRelayOffline(prev);
   res.json({ ok: true });
 });
 
@@ -1561,8 +1574,14 @@ function cleanupAllApps() {
     appProcs.delete(slug);
   }
 }
-process.on('SIGTERM', () => { cleanupAllApps(); process.exit(0); });
-process.on('SIGINT', () => { cleanupAllApps(); process.exit(0); });
+async function gracefulShutdown() {
+  const eff = getEffectiveRelay();
+  cleanupAllApps();
+  await notifyRelayOffline(eff);
+  process.exit(0);
+}
+process.on('SIGTERM', () => { gracefulShutdown(); });
+process.on('SIGINT', () => { gracefulShutdown(); });
 process.on('exit', cleanupAllApps);
 
 // Serve THIS exact NodeDesk React dashboard
@@ -1873,9 +1892,10 @@ Agar Wi-Fi / router parolingiz bo'lmasa va port \`80\`/\`443\` ni ocha olmasangi
 2. \`NodeDesk-Server.exe\` ichidagi **AI Deploy -> Monitor Relay** oynasiga (yoki \`%USERPROFILE%\\.nodedesk\\relay.json\` fayliga) Monitor saytining HTTPS manzili va tokenni kiriting.
 3. Endi istalgan AI saytni **Monitor sayti** orqali deploy qiladi, sizning PC esa har 4 soniyada o'zi chiqib uni \`~/.nodedesk/sites/<slug>/\` papkasiga avtomatik sinxronlab oladi (router paroli va port ochish shart emas!).
 
-## 3.1. Backendli saytlar va Botlar (Node.js / Python)
+## 3.1. Backendli saytlar va Botlar (Node.js / Python) + Avto-zaxira (Failover)
 - **Qo'llab-quvvatlanadigan turlar:** \`node-web\`, \`python-web\`, \`node-bot\`, \`python-bot\`.
-- **Ishga tushirish joyi:** Cloud/Render server faqat fayllarni xavfsiz qabul qiladi va navbatga qo'yadi. Kod **faqat o'zingizning Windows kompyuteringizdagi** \`~/.nodedesk/apps/<slug>/\` papkasida \`shell: false\` rejimida ishlaydi.
+- **Ishga tushirish joyi:** Asosiy rejimda kod o'zingizning Windows kompyuteringizdagi \`~/.nodedesk/apps/<slug>/\` papkasida \`shell: false\` rejimida ishlaydi.
+- **Render Avto-zaxira (Failover):** Agar kompyuteringiz o'chib qolsa yoki tarmoqdan uzilsa, Render serveri ilova va botlarni avtomatik o'zida (\`/apps/<slug>/\`) ishga tushiradi; PC qayta ulanganda Render zaxira nusxasini to'xtatib, boshqaruvni PC ga qaytaradi (botlarda dublikat polling bo'lmaydi).
 - **Web backendlar:** Avtomatik ichki port (\`4200–4999\`) ajratiladi va \`/apps/<slug>/\` manziliga proksi qilinadi.
 - **Python botlar:** Kompyuteringizda Python 3 o'rnatilgan bo'lishi kerak (\`python\`, \`py -3\` yoki \`python3\` avtomatik aniqlanadi).
 
