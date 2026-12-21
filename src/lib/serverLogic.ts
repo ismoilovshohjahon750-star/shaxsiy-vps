@@ -14,6 +14,8 @@ export function sanitizeSlug(input: string): string {
     .slice(0, 48);
 }
 
+export const MAX_DEPLOY_BYTES = 3 * 1024 * 1024 * 1024; // 3 GB
+
 const ALLOWED_EXTENSIONS = new Set([
   '.html',
   '.htm',
@@ -26,6 +28,23 @@ const ALLOWED_EXTENSIONS = new Set([
   '.md',
   '.xml',
   '.csv',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.ico',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.mp4',
+  '.webm',
+  '.mp3',
+  '.wav',
+  '.pdf',
+  '.wasm',
+  '.zip',
+  '.gz',
 ]);
 
 export function validateRelativeAssetPath(filePath: string): boolean {
@@ -260,7 +279,7 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "no-referrer" always;
 
-    client_max_body_size 10m;
+    client_max_body_size 3072m;
 
     location / {
         proxy_pass http://127.0.0.1:${safePort};
@@ -304,6 +323,27 @@ const ALLOWED_APP_EXTENSIONS = new Set([
   '.toml',
   '.sql',
   '.example',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.ico',
+  '.woff2',
+  '.mp4',
+  '.webm',
+  '.mp3',
+  '.wav',
+  '.pdf',
+  '.wasm',
+  '.db',
+  '.sqlite',
+  '.sqlite3',
+  '.bin',
+  '.pkl',
+  '.onnx',
+  '.zip',
+  '.gz',
 ]);
 
 export function validateRelativeAppPath(filePath: string): boolean {
@@ -451,6 +491,7 @@ export function generateUniversalAiPrompt(
     ``,
     `Qoidalar:`,
     `- slug: faqat kichik lotin harflar, raqam va chiziqcha (2–48 belgi).`,
+    `- Maksimal umumiy hajm: 3 GB (256 MB gacha JSON, undan kattasi uchun POST ${cleanBase}/api/upload/chunk?kind=app|site&slug=...&path=...&offset=0).`,
     `- Backend web ilovalar PORT (process.env.PORT / os.environ["PORT"]) va 127.0.0.1 hostida ishlasin.`,
     `- Deploy natijasida qaytgan URL yoki holat/log natijasini menga yozib ber.`,
   ].join('\n');
@@ -468,11 +509,12 @@ export function buildLlmsTxt(baseUrl: string): string {
     `## Endpoints`,
     `- GET   /api/ai/manifest            (public) Full JSON API spec`,
     `- GET   /api/deploy/sites           (Bearer) List deployed static sites`,
-    `- POST  /api/deploy                 (Bearer) Deploy static site (requires index.html; max 25 files / 4 MB)`,
+    `- POST  /api/deploy                 (Bearer) Deploy static site (requires index.html; max 200 files / 3 GB total, JSON up to 256 MB)`,
+    `- POST  /api/upload/chunk           (Bearer) Stream binary chunk (application/octet-stream, max 32 MB/chunk) up to 3 GB total`,
     `- DELETE /api/deploy/sites/:slug    (Bearer deploy:full) Delete a static site`,
     `- GET   /api/apps                   (Bearer) List backend apps & bots (secrets masked)`,
     `- GET   /api/apps/:slug             (Bearer) Get single app/bot status and last 120 log lines`,
-    `- POST  /api/apps                   (Bearer) Deploy node-web, node-bot, python-web, or python-bot (max 40 files / 4 MB)`,
+    `- POST  /api/apps                   (Bearer) Deploy node-web, node-bot, python-web, or python-bot (max 200 files / 3 GB total)`,
     `- POST  /api/apps/:slug/control     (Bearer) Body: {"action":"start"|"stop"|"restart"}`,
     `- PATCH /api/apps/:slug/failover    (Bearer) Body: {"failoverEnabled":true|false}`,
     `- DELETE /api/apps/:slug           (Bearer deploy:full) Delete an app or bot`,

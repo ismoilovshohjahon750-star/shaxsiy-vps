@@ -332,16 +332,21 @@ const AUTH_FILE = path.join(DATA_DIR, 'auth.json');
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
+const MAX_DEPLOY_BYTES = 3 * 1024 * 1024 * 1024; // 3 GB
+
 fs.mkdirSync(SITES_DIR, { recursive: true });
 fs.mkdirSync(APPS_DIR, { recursive: true });
-app.use(express.json({ limit: '6mb' }));
+app.use('/api/upload/chunk', express.raw({ type: 'application/octet-stream', limit: '32mb' }));
+app.use(express.json({ limit: '256mb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   const p = req.path;
-  if (p === '/api/deploy' || p === '/api/deploy/sites' || p.startsWith('/api/deploy/sites/') || p === '/api/apps' || p.startsWith('/api/apps/') || p === '/api/ai/manifest' || p === '/llms.txt') {
+  if (p === '/api/deploy' || p === '/api/deploy/sites' || p.startsWith('/api/deploy/sites/') || p === '/api/apps' || p.startsWith('/api/apps/') || p === '/api/upload/chunk' || p === '/api/ai/manifest' || p === '/llms.txt') {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
     if (req.method === 'OPTIONS') return res.status(204).end();
   }
@@ -355,7 +360,9 @@ app.get('/llms.txt', (req, res) => {
     'Base URL: ' + origin,
     'Auth: Authorization: Bearer <nd_live_token>',
     'Manifest: ' + origin + '/api/ai/manifest',
-    'POST /api/deploy — Static site (index.html required)',
+    'Max Total Size: 3 GB (3072 MB)',
+    'POST /api/deploy — Static site (index.html required, JSON <= 256 MB)',
+    'POST /api/upload/chunk — Stream binary chunks up to 3 GB total',
     'GET  /api/deploy/sites — List static sites',
     'POST /api/apps — Backend/bot (node-web | node-bot | python-web | python-bot)',
     'GET  /api/apps — List apps & bots (secrets masked)',
@@ -372,7 +379,9 @@ app.get('/api/ai/manifest', (req, res) => {
     baseUrl: origin,
     auth: { type: 'Bearer', header: 'Authorization: Bearer <nd_live_token>' },
     runtimes: ['node-web', 'node-bot', 'python-web', 'python-bot'],
-    endpoints: ['/api/deploy', '/api/deploy/sites', '/api/apps', '/api/apps/:slug', '/api/apps/:slug/control'],
+    maxPayloadBytes: MAX_DEPLOY_BYTES,
+    maxJsonBodyBytes: 256 * 1024 * 1024,
+    endpoints: ['/api/deploy', '/api/upload/chunk', '/api/deploy/sites', '/api/apps', '/api/apps/:slug', '/api/apps/:slug/control'],
   });
 });
 
@@ -838,6 +847,21 @@ app.delete('/api/deploy/tokens/:id', requireAdmin, (req, res) => {
   saveState();
   res.json({ ok: true });
 });
+const ALLOWED_SITE_EXT = new Set(['.html', '.htm', '.css', '.js', '.mjs', '.json', '.svg', '.txt', '.md', '.xml', '.csv', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.woff', '.woff2', '.ttf', '.mp4', '.webm', '.mp3', '.wav', '.pdf', '.wasm', '.zip', '.gz']);
+function collectRelFiles(rootDir, currentDir, out) {
+  currentDir = currentDir || rootDir;
+  out = out || [];
+  if (!fs.existsSync(currentDir)) return out;
+  for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+    const full = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) collectRelFiles(rootDir, full, out);
+    else if (entry.isFile()) out.push({ rel: path.relative(rootDir, full).replace(/\\\\/g, '/'), bytes: fs.statSync(full).size });
+  }
+  return out;
+}
+function getDirTotalBytes(rootDir) {
+  return collectRelFiles(rootDir).reduce((s, x) => s + x.bytes, 0);
+}
 app.post('/api/deploy', (req, res) => {
   const bearer = getBearer(req);
   let actor = isAdmin(req) ? 'Administrator' : '';
@@ -848,24 +872,28 @@ app.post('/api/deploy', (req, res) => {
   if (!actor) return res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
   const { slug, title, description, files } = req.body || {};
   if (!/^[a-z0-9][a-z0-9-]{1,47}$/.test(String(slug || ''))) return res.status(400).json({ error: 'slug noto‘g‘ri.' });
-  if (!Array.isArray(files) || !files.length) return res.status(400).json({ error: 'Kamida bitta fayl yuboring.' });
-  const allowedExt = new Set(['.html', '.htm', '.css', '.js', '.json', '.svg', '.txt', '.md']);
+  if (!Array.isArray(files) || !files.length || files.length > 200) return res.status(400).json({ error: '1 tadan 200 tagacha fayl yuboring.' });
   const siteDir = resolveSafe(SITES_DIR, slug);
   if (!siteDir) return res.status(400).json({ error: 'Xavfsiz bo‘lmagan katalog.' });
-  fs.rmSync(siteDir, { recursive: true, force: true });
-  fs.mkdirSync(siteDir, { recursive: true });
   let totalBytes = 0;
+  const checked = [];
   for (const f of files) {
     const ext = path.extname(String(f.path || '')).toLowerCase();
-    if (!allowedExt.has(ext)) return res.status(400).json({ error: 'Ruxsat etilmagan fayl: ' + ext });
+    if (!ALLOWED_SITE_EXT.has(ext)) return res.status(400).json({ error: 'Ruxsat etilmagan fayl: ' + ext });
     const target = resolveSafe(siteDir, String(f.path));
     if (!target) return res.status(400).json({ error: 'Xavfsiz bo‘lmagan yo‘l.' });
-    fs.mkdirSync(path.dirname(target), { recursive: true });
     const content = String(f.content || '');
     totalBytes += Buffer.byteLength(content, 'utf8');
-    fs.writeFileSync(target, content, 'utf8');
+    if (totalBytes > MAX_DEPLOY_BYTES) return res.status(413).json({ error: 'Sayt hajmi 3 GB (3072 MB) dan oshmasin.' });
+    checked.push({ rel: String(f.path), target, content });
   }
-  const site = { id: crypto.randomUUID(), slug, title: String(title || slug), description: String(description || ''), url: '/sites/' + slug + '/', filesCount: files.length, totalBytes, deployedBy: actor, deployedAt: new Date().toISOString(), files: files.map((f) => f.path) };
+  fs.rmSync(siteDir, { recursive: true, force: true });
+  fs.mkdirSync(siteDir, { recursive: true });
+  for (const f of checked) {
+    fs.mkdirSync(path.dirname(f.target), { recursive: true });
+    fs.writeFileSync(f.target, f.content, 'utf8');
+  }
+  const site = { id: crypto.randomUUID(), slug, title: String(title || slug), description: String(description || ''), url: '/sites/' + slug + '/', filesCount: checked.length, totalBytes, deployedBy: actor, deployedAt: new Date().toISOString(), files: checked.map((f) => f.rel) };
   state.sites = [site, ...state.sites.filter((s) => s.slug !== slug)];
   addAudit(actor, 'Sayt deploy qilindi', site.url);
   res.status(201).json({ ok: true, site, url: req.protocol + '://' + req.get('host') + site.url });
@@ -894,7 +922,7 @@ app.use('/sites', (_req, res, next) => {
 
 // ---- Local Backend Web Apps & Node.js / Python Bots Runner (shell: false) ----
 const VALID_APP_RUNTIMES = new Set(['node-web', 'node-bot', 'python-web', 'python-bot']);
-const ALLOWED_APP_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.json', '.py', '.txt', '.md', '.html', '.htm', '.css', '.svg', '.xml', '.csv', '.yml', '.yaml', '.toml', '.sql', '.example']);
+const ALLOWED_APP_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.json', '.py', '.txt', '.md', '.html', '.htm', '.css', '.svg', '.xml', '.csv', '.yml', '.yaml', '.toml', '.sql', '.example', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.woff2', '.mp4', '.webm', '.mp3', '.wav', '.pdf', '.wasm', '.db', '.sqlite', '.sqlite3', '.bin', '.pkl', '.onnx', '.zip', '.gz']);
 const BLOCKED_ENV_KEYS = new Set(['PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'COMSPEC', 'SYSTEMROOT', 'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'SSL_CERT_FILE', 'PORT']);
 
 const appProcs = new Map();
@@ -1111,32 +1139,45 @@ async function deployManagedApp(payload, actor) {
   const runtime = String(payload.runtime || '').trim();
   const entry = String(payload.entry || '').trim().replace(/\\\\/g, '/');
   const autoStart = payload.autoStart !== false;
+  const diskBacked = Boolean(payload.diskBacked);
   const files = Array.isArray(payload.files) ? payload.files : [];
+  const filePaths = Array.isArray(payload.filePaths) ? payload.filePaths : [];
 
   if (!/^[a-z0-9][a-z0-9-]{1,47}$/.test(slug) || slug === 'nodedesk-monitor') {
     throw new Error('Noto‘g‘ri yoki himoyalangan slug.');
   }
   if (!VALID_APP_RUNTIMES.has(runtime)) throw new Error('Noto‘g‘ri runtime: ' + runtime);
   if (!isSafeAppRelPath(entry)) throw new Error('Noto‘g‘ri entry fayli.');
-  if (!files.length || files.length > 40) throw new Error('1–40 ta fayl yuboring.');
+  if (!diskBacked && (!files.length || files.length > 200)) throw new Error('1–200 ta fayl yuboring.');
+  if (diskBacked && (!filePaths.length || filePaths.length > 200)) throw new Error('1–200 ta fayl yuboring.');
 
   const appDir = resolveSafe(APPS_DIR, slug);
   if (!appDir) throw new Error('Xavfsiz bo‘lmagan katalog.');
 
   const checked = [];
   let totalBytes = 0;
-  for (const f of files) {
-    const rel = String((f && f.path) || '').trim().replace(/\\\\/g, '/');
-    if (!isSafeAppRelPath(rel)) throw new Error('Ruxsat etilmagan fayl: ' + rel);
-    const target = resolveSafe(appDir, rel);
-    if (!target) throw new Error('Xavfsiz bo‘lmagan yo‘l.');
-    const content = String((f && f.content) || '');
-    totalBytes += Buffer.byteLength(content, 'utf8');
-    if (totalBytes > 4 * 1024 * 1024) throw new Error('Hajm 4 MB dan oshmasin.');
-    checked.push({ rel, target, content });
-  }
-  if (!checked.some((f) => f.rel.toLowerCase() === entry.toLowerCase())) {
-    throw new Error('entry fayli files ichida topilmadi.');
+  if (!diskBacked) {
+    for (const f of files) {
+      const rel = String((f && f.path) || '').trim().replace(/\\\\/g, '/');
+      if (!isSafeAppRelPath(rel)) throw new Error('Ruxsat etilmagan fayl: ' + rel);
+      const target = resolveSafe(appDir, rel);
+      if (!target) throw new Error('Xavfsiz bo‘lmagan yo‘l.');
+      const content = String((f && f.content) || '');
+      totalBytes += Buffer.byteLength(content, 'utf8');
+      if (totalBytes > MAX_DEPLOY_BYTES) throw new Error('Hajm 3 GB (3072 MB) dan oshmasin.');
+      checked.push({ rel, target, content });
+    }
+    if (!checked.some((f) => f.rel.toLowerCase() === entry.toLowerCase())) {
+      throw new Error('entry fayli files ichida topilmadi.');
+    }
+  } else {
+    for (const rawRel of filePaths) {
+      const rel = String(rawRel || '').trim().replace(/\\\\/g, '/');
+      if (!isSafeAppRelPath(rel)) throw new Error('Ruxsat etilmagan fayl: ' + rel);
+      const target = resolveSafe(appDir, rel);
+      if (!target) throw new Error('Xavfsiz bo‘lmagan yo‘l.');
+      checked.push({ rel, target, content: null });
+    }
   }
 
   const prev = state.apps.find((a) => a.slug === slug);
@@ -1151,11 +1192,16 @@ async function deployManagedApp(payload, actor) {
   }
 
   stopAppProcess(slug);
-  fs.rmSync(appDir, { recursive: true, force: true });
-  fs.mkdirSync(appDir, { recursive: true });
-  for (const f of checked) {
-    fs.mkdirSync(path.dirname(f.target), { recursive: true });
-    fs.writeFileSync(f.target, f.content, 'utf8');
+  if (!diskBacked) {
+    fs.rmSync(appDir, { recursive: true, force: true });
+    fs.mkdirSync(appDir, { recursive: true });
+    for (const f of checked) {
+      fs.mkdirSync(path.dirname(f.target), { recursive: true });
+      fs.writeFileSync(f.target, f.content, 'utf8');
+    }
+  } else {
+    totalBytes = getDirTotalBytes(appDir);
+    if (totalBytes > MAX_DEPLOY_BYTES) throw new Error('Hajm 3 GB (3072 MB) dan oshmasin.');
   }
 
   const now = new Date().toISOString();
@@ -1284,6 +1330,61 @@ app.delete('/api/apps/:slug', (req, res) => {
   saveState();
   addAudit(actor, 'Ilova / bot o‘chirildi', slug);
   res.json({ ok: true });
+});
+
+// Streaming binary chunk upload on PC agent (supports up to 3 GB)
+app.post('/api/upload/chunk', async (req, res) => {
+  const actor = getAiActor(req, 'write');
+  if (!actor) return res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
+  const kind = String(req.query.kind || '').trim().toLowerCase();
+  if (kind !== 'site' && kind !== 'app') return res.status(400).json({ error: 'kind site yoki app bo‘lsin.' });
+  const slug = String(req.query.slug || '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{1,47}$/.test(slug) || slug === 'nodedesk-monitor') return res.status(400).json({ error: 'Noto‘g‘ri slug.' });
+  const relPath = String(req.query.path || '').trim().replace(/\\\\/g, '/');
+  const validPath = kind === 'site'
+    ? (relPath && !relPath.includes('..') && !relPath.startsWith('/') && ALLOWED_SITE_EXT.has(path.extname(relPath).toLowerCase()))
+    : isSafeAppRelPath(relPath);
+  if (!validPath) return res.status(400).json({ error: 'Ruxsat etilmagan fayl: ' + relPath });
+  const offset = Number(req.query.offset || 0);
+  if (!Number.isSafeInteger(offset) || offset < 0) return res.status(400).json({ error: 'Noto‘g‘ri offset.' });
+  const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  const baseDir = kind === 'site' ? SITES_DIR : APPS_DIR;
+  const rootDir = resolveSafe(baseDir, slug);
+  const targetFile = rootDir ? resolveSafe(rootDir, relPath) : null;
+  if (!rootDir || !targetFile) return res.status(400).json({ error: 'Xavfsiz bo‘lmagan yo‘l.' });
+  fs.mkdirSync(rootDir, { recursive: true });
+  const prevSize = fs.existsSync(targetFile) ? fs.statSync(targetFile).size : 0;
+  const reset = offset === 0 && (req.query.reset === '1' || req.query.reset === 'true' || !fs.existsSync(targetFile));
+  const projected = getDirTotalBytes(rootDir) - prevSize + (reset ? chunk.length : Math.max(prevSize, offset + chunk.length));
+  if (projected > MAX_DEPLOY_BYTES) return res.status(413).json({ error: 'Hajm 3 GB (3072 MB) dan oshmasin.' });
+  fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+  const fd = fs.openSync(targetFile, reset ? 'w' : (fs.existsSync(targetFile) ? 'r+' : 'w'));
+  try {
+    if (chunk.length > 0) fs.writeSync(fd, chunk, 0, chunk.length, reset ? 0 : offset);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const filesList = collectRelFiles(rootDir);
+  const totalBytes = filesList.reduce((s, x) => s + x.bytes, 0);
+  const complete = req.query.complete === '1' || req.query.complete === 'true';
+  if (!complete) return res.json({ ok: true, slug, path: relPath, totalBytes });
+  if (kind === 'site') {
+    const site = { id: crypto.randomUUID(), slug, title: String(req.query.title || slug).slice(0, 80), description: String(req.query.description || '').slice(0, 200), url: '/sites/' + slug + '/', filesCount: filesList.length, totalBytes, deployedBy: actor, deployedAt: new Date().toISOString(), files: filesList.map((f) => f.rel) };
+    state.sites = [site, ...state.sites.filter((s) => s.slug !== slug)];
+    saveState();
+    return res.status(201).json({ ok: true, site, totalBytes });
+  }
+  const rec = await deployManagedApp({
+    slug,
+    title: req.query.title || slug,
+    description: req.query.description || '',
+    runtime: req.query.runtime || 'python-bot',
+    entry: req.query.entry || (filesList[0] && filesList[0].rel) || 'bot.py',
+    autoStart: req.query.autoStart !== '0',
+    diskBacked: true,
+    filePaths: filesList.map((f) => f.rel),
+  }, actor);
+  res.status(201).json({ ok: true, app: toPublicApp(rec), totalBytes });
 });
 
 // Remote & Terminal
@@ -1455,7 +1556,13 @@ async function runRelaySync() {
     if (!pullRes.ok) throw new Error('Relay pull HTTP ' + pullRes.status);
     const data = await pullRes.json();
     const jobs = Array.isArray(data.jobs) ? data.jobs : [];
-    const allowedExt = new Set(['.html', '.htm', '.css', '.js', '.mjs', '.json', '.svg', '.txt', '.md', '.xml', '.csv']);
+    async function downloadRelayBlob(kind, slug, relPath, destPath) {
+      const url = eff.relayUrl + '/api/relay/blob?kind=' + encodeURIComponent(kind) + '&slug=' + encodeURIComponent(slug) + '&path=' + encodeURIComponent(relPath);
+      const r = await fetch(url, { headers: { Authorization: 'Bearer ' + eff.token } });
+      if (!r.ok || !r.body) throw new Error('Blob yuklash xatosi HTTP ' + r.status);
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(destPath));
+    }
     for (const job of jobs) {
       let ok = false;
       let errMsg = null;
@@ -1466,6 +1573,19 @@ async function runRelaySync() {
           throw new Error('Noto‘g‘ri yoki himoyalangan slug.');
         }
         if (job.type === 'app-deploy') {
+          if (job.diskBacked && Array.isArray(job.filePaths)) {
+            const appDir = resolveSafe(APPS_DIR, slug);
+            if (!appDir) throw new Error('Xavfsiz bo‘lmagan katalog.');
+            stopAppProcess(slug);
+            fs.rmSync(appDir, { recursive: true, force: true });
+            fs.mkdirSync(appDir, { recursive: true });
+            for (const rel of job.filePaths) {
+              if (!isSafeAppRelPath(rel)) throw new Error('Ruxsat etilmagan fayl: ' + rel);
+              const target = resolveSafe(appDir, rel);
+              if (!target) throw new Error('Xavfsiz bo‘lmagan yo‘l.');
+              await downloadRelayBlob('app', slug, rel, target);
+            }
+          }
           const rec = await deployManagedApp(job, 'Monitor Relay (AI)');
           localUrl = rec.url ? 'http://127.0.0.1:' + PORT + rec.url : null;
           ok = true;
@@ -1501,6 +1621,35 @@ async function runRelaySync() {
             state.sites = state.sites.filter((s) => s.slug !== slug);
             addAudit('Monitor Relay', 'Sayt o‘chirildi (sinxron)', slug);
             ok = true;
+          } else if (job.diskBacked && Array.isArray(job.filePaths)) {
+            if (!job.filePaths.length) throw new Error('Fayllar ro‘yxati bo‘sh.');
+            fs.rmSync(siteDir, { recursive: true, force: true });
+            fs.mkdirSync(siteDir, { recursive: true });
+            let totalBytes = 0;
+            for (const rel of job.filePaths) {
+              const ext = path.extname(String(rel || '')).toLowerCase();
+              if (!ALLOWED_SITE_EXT.has(ext)) throw new Error('Ruxsat etilmagan fayl: ' + ext);
+              const target = resolveSafe(siteDir, rel);
+              if (!target) throw new Error('Xavfsiz bo‘lmagan yo‘l.');
+              await downloadRelayBlob('site', slug, rel, target);
+              totalBytes += fs.statSync(target).size;
+            }
+            const site = {
+              id: crypto.randomUUID(),
+              slug,
+              title: String(job.title || slug).slice(0, 80),
+              description: String(job.description || '').slice(0, 200),
+              url: '/sites/' + slug + '/',
+              filesCount: job.filePaths.length,
+              totalBytes,
+              deployedBy: 'Monitor Relay (AI)',
+              deployedAt: new Date().toISOString(),
+              files: job.filePaths,
+            };
+            state.sites = [site, ...state.sites.filter((s) => s.slug !== slug)];
+            addAudit('Monitor Relay', 'Katta sayt avtomatik sinxronlandi', site.url);
+            localUrl = 'http://127.0.0.1:' + PORT + site.url;
+            ok = true;
           } else {
             const files = Array.isArray(job.files) ? job.files : [];
             if (!files.length) throw new Error('Fayllar ro‘yxati bo‘sh.');
@@ -1509,11 +1658,12 @@ async function runRelaySync() {
             for (const f of files) {
               const rel = String((f && f.path) || '').trim();
               const ext = path.extname(rel).toLowerCase();
-              if (!allowedExt.has(ext)) throw new Error('Ruxsat etilmagan fayl: ' + ext);
+              if (!ALLOWED_SITE_EXT.has(ext)) throw new Error('Ruxsat etilmagan fayl: ' + ext);
               const target = resolveSafe(siteDir, rel);
               if (!target) throw new Error('Xavfsiz bo‘lmagan yo‘l.');
               const content = String((f && f.content) || '');
               totalBytes += Buffer.byteLength(content, 'utf8');
+              if (totalBytes > MAX_DEPLOY_BYTES) throw new Error('Sayt hajmi 3 GB dan oshmasin.');
               checked.push({ rel, target, content });
             }
             fs.rmSync(siteDir, { recursive: true, force: true });

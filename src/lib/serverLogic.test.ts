@@ -13,6 +13,7 @@ import {
   generateAiDeployPrompt,
   generateUniversalAiPrompt,
   buildLlmsTxt,
+  MAX_DEPLOY_BYTES,
   parseEnvText,
   sanitizeSlug,
   validateAppRuntime,
@@ -184,7 +185,13 @@ test('generateUniversalAiPrompt and buildLlmsTxt expose full AI deploy surface',
 
   const llms = buildLlmsTxt('https://vps.cloudbot.uz/');
   assert.ok(llms.includes('/api/deploy'));
+  assert.ok(llms.includes('/api/upload/chunk'));
+  assert.ok(llms.includes('3 GB'));
   assert.ok(llms.includes('/api/apps/:slug/control'));
   assert.ok(llms.includes('python-bot'));
   assert.ok(llms.includes('shell: false'));
+  assert.equal(MAX_DEPLOY_BYTES, 3 * 1024 * 1024 * 1024);
+  assert.ok(buildNginxConfig('vps.example.uz', 4080).includes('client_max_body_size 3072m;'));
+  assert.equal(validateRelativeAssetPath('video/intro.mp4'), true);
+  assert.equal(validateRelativeAppPath('data/bot.sqlite3'), true);
 });

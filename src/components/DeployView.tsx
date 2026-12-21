@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Copy, ExternalLink, Link2, Plus, Rocket, Trash2 } from 'lucide-react';
-import { apiRequest } from './api';
+import { Upload } from 'lucide-react';
+import { apiRequest, uploadFilesChunked } from './api';
 import {
   formatBytes,
   generateAiDeployPrompt,
@@ -61,6 +62,7 @@ export function DeployView({ token, onNotify, onNavigate }: DeployViewProps) {
   const [description, setDescription] = useState('AI Deploy orqali joylangan sinov sayti');
   const [htmlContent, setHtmlContent] = useState(STARTER_HTML);
   const [deploying, setDeploying] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number; file: string } | null>(null);
 
   // Preview site
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -212,6 +214,43 @@ export function DeployView({ token, onNotify, onNavigate }: DeployViewProps) {
       setError((err as Error).message);
     } finally {
       setDeploying(false);
+    }
+  };
+
+  const handleLargeSiteFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const cleanSlug = sanitizeSlug(slug);
+    if (!cleanSlug) {
+      setError('Avval to‘g‘ri sayt manzili (slug) kiriting.');
+      return;
+    }
+    setDeploying(true);
+    setError('');
+    const selected = Array.from(fileList);
+    const total = selected.reduce((s, f) => s + f.size, 0);
+    setUploadProgress({ done: 0, total, file: selected[0].name });
+    try {
+      const res = (await uploadFilesChunked({
+        token,
+        kind: 'site',
+        slug: cleanSlug,
+        files: selected,
+        title: title || cleanSlug,
+        description,
+        onProgress: (done, tot, fileName) => setUploadProgress({ done, total: tot, file: fileName }),
+      })) as { site?: DeployedSite };
+      if (res?.site) {
+        setSites((prev) => [res.site!, ...prev.filter((s) => s.slug !== res.site!.slug)]);
+        setPreviewUrl(res.site.url);
+      } else {
+        await loadData();
+      }
+      onNotify(`Sayt fayllari (${formatBytes(total)}) 3 GB oqimli yuklash orqali joylandi.`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setDeploying(false);
+      setUploadProgress(null);
     }
   };
 
@@ -683,6 +722,46 @@ export function DeployView({ token, onNotify, onNavigate }: DeployViewProps) {
               onChange={(e) => setHtmlContent(e.target.value)}
               className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
             />
+          </div>
+
+          <div className="space-y-2 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-3 bg-slate-50/70 dark:bg-slate-950/50">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-slate-600 dark:text-slate-300">
+                Yoki katta fayl / sayt aktivlarini yuklang (<strong>3 GB gacha</strong>):
+              </span>
+              <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" />
+                <span>Fayllarni tanlash</span>
+                <input
+                  type="file"
+                  multiple
+                  disabled={deploying}
+                  onChange={(e) => {
+                    handleLargeSiteFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                  className="sr-only"
+                />
+              </label>
+            </div>
+            {uploadProgress && (
+              <div className="space-y-1">
+                <div className="flex justify-between text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                  <span className="truncate max-w-[65%]">{uploadProgress.file}</span>
+                  <span>
+                    {formatBytes(uploadProgress.done)} / {formatBytes(uploadProgress.total)}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-teal-600 transition-all"
+                    style={{
+                      width: `${uploadProgress.total > 0 ? Math.min(100, Math.round((uploadProgress.done / uploadProgress.total) * 100)) : 100}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           <button

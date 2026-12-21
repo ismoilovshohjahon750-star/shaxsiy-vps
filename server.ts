@@ -29,6 +29,7 @@ import {
   formatBytes,
   formatUptime,
   getSafeCommandCatalog,
+  MAX_DEPLOY_BYTES,
   validateAppRuntime,
   validateDomainName,
   validateEnvKey,
@@ -73,6 +74,8 @@ interface StoredToken extends DeployTokenMeta {
 interface StoredRelayJob extends RelayJobMeta {
   description: string;
   files: Array<{ path: string; content: string }>;
+  filePaths?: string[];
+  diskBacked?: boolean;
   runtime?: AppRuntime;
   entry?: string;
   env?: Record<string, string>;
@@ -619,10 +622,36 @@ function getRelayActor(req: Request): string {
   return getAiActor(req, 'write');
 }
 
+function collectRelativeFiles(rootDir: string, currentDir = rootDir, out: Array<{ rel: string; bytes: number }> = []): Array<{ rel: string; bytes: number }> {
+  if (!fs.existsSync(currentDir)) return out;
+  for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+    const full = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      collectRelativeFiles(rootDir, full, out);
+    } else if (entry.isFile()) {
+      const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+      out.push({ rel, bytes: fs.statSync(full).size });
+    }
+  }
+  return out;
+}
+
+function getDirectoryTotalBytes(rootDir: string): number {
+  return collectRelativeFiles(rootDir).reduce((sum, item) => sum + item.bytes, 0);
+}
+
 function enqueueRelayJob(job: Omit<StoredRelayJob, 'id' | 'status' | 'createdAt' | 'pulledAt' | 'syncedAt' | 'localUrl' | 'error'>): StoredRelayJob {
   if (!Array.isArray(state.relayJobs)) state.relayJobs = [];
+  let inlineBytes = 0;
+  for (const f of job.files) {
+    inlineBytes += Buffer.byteLength(f.content || '', 'utf8');
+  }
+  const diskBacked = Boolean(job.diskBacked) || inlineBytes > 2 * 1024 * 1024;
   const created: StoredRelayJob = {
     ...job,
+    files: diskBacked ? [] : job.files,
+    filePaths: diskBacked ? (job.filePaths ?? job.files.map((f) => f.path)) : undefined,
+    diskBacked,
     id: crypto.randomUUID(),
     status: 'pending',
     createdAt: new Date().toISOString(),
@@ -1000,7 +1029,8 @@ function allocateNextVpnIp(): string {
 async function start() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '6mb' }));
+  app.use('/api/upload/chunk', express.raw({ type: 'application/octet-stream', limit: '32mb' }));
+  app.use(express.json({ limit: '256mb' }));
 
   // Basic security headers for main app responses
   app.use((req, res, next) => {
@@ -1018,6 +1048,7 @@ async function start() {
       p.startsWith('/api/deploy/sites/') ||
       p === '/api/apps' ||
       p.startsWith('/api/apps/') ||
+      p === '/api/upload/chunk' ||
       p === '/api/ai/manifest' ||
       p === '/llms.txt';
     if (isAiApi) {
@@ -1052,19 +1083,21 @@ async function start() {
       endpoints: [
         { method: 'GET', path: '/api/ai/manifest', auth: 'none', purpose: 'Machine-readable API schema' },
         { method: 'GET', path: '/api/deploy/sites', auth: 'Bearer', purpose: 'List deployed static sites' },
-        { method: 'POST', path: '/api/deploy', auth: 'Bearer', purpose: 'Deploy static site (index.html required, max 25 files / 4 MB)' },
+        { method: 'POST', path: '/api/deploy', auth: 'Bearer', purpose: 'Deploy static site (index.html required, max 200 files / 3 GB total, JSON <= 256 MB)' },
+        { method: 'POST', path: '/api/upload/chunk', auth: 'Bearer', purpose: 'Stream binary chunks (application/octet-stream, max 32 MB/chunk) up to 3 GB total' },
         { method: 'DELETE', path: '/api/deploy/sites/:slug', auth: 'Bearer (deploy:full)', purpose: 'Delete a deployed static site' },
         { method: 'GET', path: '/api/apps', auth: 'Bearer', purpose: 'List backend apps and bots (env values masked)' },
         { method: 'GET', path: '/api/apps/:slug', auth: 'Bearer', purpose: 'Inspect single app/bot status and logs' },
-        { method: 'POST', path: '/api/apps', auth: 'Bearer', purpose: 'Deploy node-web, node-bot, python-web, or python-bot' },
+        { method: 'POST', path: '/api/apps', auth: 'Bearer', purpose: 'Deploy node-web, node-bot, python-web, or python-bot (max 200 files / 3 GB total)' },
         { method: 'POST', path: '/api/apps/:slug/control', auth: 'Bearer', purpose: 'Send start, stop, or restart action' },
         { method: 'PATCH', path: '/api/apps/:slug/failover', auth: 'Bearer', purpose: 'Enable or disable automatic Render cloud failover when PC is offline' },
         { method: 'DELETE', path: '/api/apps/:slug', auth: 'Bearer (deploy:full)', purpose: 'Delete an app or bot' },
       ],
       runtimes: ['node-web', 'node-bot', 'python-web', 'python-bot'],
-      maxStaticFiles: 25,
-      maxAppFiles: 40,
-      maxPayloadBytes: 4 * 1024 * 1024,
+      maxStaticFiles: 200,
+      maxAppFiles: 200,
+      maxPayloadBytes: MAX_DEPLOY_BYTES,
+      maxJsonBodyBytes: 256 * 1024 * 1024,
     });
   });
 
@@ -1430,8 +1463,8 @@ async function start() {
       res.status(400).json({ error: 'slug faqat kichik lotin harflar, raqam va chiziqchadan iborat bo‘lsin (2–48 belgi).' });
       return;
     }
-    if (!Array.isArray(files) || files.length === 0 || files.length > 25) {
-      res.status(400).json({ error: '1 tadan 25 tagacha fayl yuborilishi kerak.' });
+    if (!Array.isArray(files) || files.length === 0 || files.length > 200) {
+      res.status(400).json({ error: '1 tadan 200 tagacha fayl yuborilishi kerak.' });
       return;
     }
 
@@ -1453,8 +1486,8 @@ async function start() {
       }
       const bytes = Buffer.byteLength(content, 'utf8');
       totalBytes += bytes;
-      if (totalBytes > 4 * 1024 * 1024) {
-        res.status(400).json({ error: 'Sayt umumiy hajmi 4 MB dan oshmasligi kerak.' });
+      if (totalBytes > MAX_DEPLOY_BYTES) {
+        res.status(413).json({ error: 'Sayt umumiy hajmi 3 GB (3072 MB) dan oshmasligi kerak.' });
         return;
       }
       sanitizedFiles.push({ relPath, content, bytes });
@@ -1626,8 +1659,8 @@ async function start() {
       res.status(400).json({ error: 'entry fayl yo‘li noto‘g‘ri.' });
       return;
     }
-    if (!Array.isArray(files) || files.length === 0 || files.length > 40) {
-      res.status(400).json({ error: '1 tadan 40 tagacha fayl yuborilishi kerak.' });
+    if (!Array.isArray(files) || files.length === 0 || files.length > 200) {
+      res.status(400).json({ error: '1 tadan 200 tagacha fayl yuborilishi kerak.' });
       return;
     }
 
@@ -1648,8 +1681,8 @@ async function start() {
       }
       const bytes = Buffer.byteLength(content, 'utf8');
       totalBytes += bytes;
-      if (totalBytes > 4 * 1024 * 1024) {
-        res.status(400).json({ error: 'Ilova umumiy hajmi 4 MB dan oshmasligi kerak.' });
+      if (totalBytes > MAX_DEPLOY_BYTES) {
+        res.status(413).json({ error: 'Ilova umumiy hajmi 3 GB (3072 MB) dan oshmasligi kerak.' });
         return;
       }
       sanitizedFiles.push({ relPath, content, bytes });
@@ -1853,9 +1886,12 @@ async function start() {
       res.status(404).json({ error: 'Ilova yoki bot topilmadi.' });
       return;
     }
-    const nextEnabled = typeof req.body?.enabled === 'boolean'
-      ? req.body.enabled
-      : targetApp.failoverEnabled === false;
+    const nextEnabled =
+      typeof req.body?.failoverEnabled === 'boolean'
+        ? req.body.failoverEnabled
+        : typeof req.body?.enabled === 'boolean'
+          ? req.body.enabled
+          : targetApp.failoverEnabled === false;
     targetApp.failoverEnabled = nextEnabled;
     targetApp.updatedAt = new Date().toISOString();
     if (!nextEnabled) {
@@ -1867,6 +1903,180 @@ async function start() {
     persistState();
     addAudit(actor, nextEnabled ? 'Render zaxira (failover) yoqildi' : 'Render zaxira (failover) o‘chirildi', slug);
     res.json({ ok: true, app: toPublicApp(targetApp) });
+  });
+
+  // Streaming binary chunk upload endpoint (supports up to 3 GB without RAM bloat)
+  app.post('/api/upload/chunk', async (req, res) => {
+    const actor = getAiActor(req, 'write');
+    if (!actor) {
+      res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
+      return;
+    }
+    const kind = String(req.query.kind || '').trim().toLowerCase();
+    if (kind !== 'site' && kind !== 'app') {
+      res.status(400).json({ error: 'kind faqat site yoki app bo‘lishi kerak.' });
+      return;
+    }
+    const slug = String(req.query.slug || '').trim().toLowerCase();
+    if (!validateSlug(slug) || slug === 'nodedesk-monitor') {
+      res.status(400).json({ error: 'Noto‘g‘ri yoki himoyalangan slug.' });
+      return;
+    }
+    const relPath = String(req.query.path || '').trim().replace(/\\/g, '/');
+    const pathValid = kind === 'site' ? validateRelativeAssetPath(relPath) : validateRelativeAppPath(relPath);
+    if (!pathValid) {
+      res.status(400).json({ error: `Ruxsat etilmagan fayl nomi yoki turi: ${relPath}` });
+      return;
+    }
+    const offsetRaw = Number(req.query.offset ?? 0);
+    if (!Number.isSafeInteger(offsetRaw) || offsetRaw < 0) {
+      res.status(400).json({ error: 'offset manfiy bo‘lmagan butun son bo‘lishi kerak.' });
+      return;
+    }
+    const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const baseDir = kind === 'site' ? SITES_DIR : APPS_DIR;
+    const targetRoot = resolveSafeChildPath(baseDir, slug);
+    const targetFile = targetRoot ? resolveSafeChildPath(targetRoot, relPath) : null;
+    if (!targetRoot || !targetFile) {
+      res.status(400).json({ error: 'Xavfsiz bo‘lmagan fayl yo‘li.' });
+      return;
+    }
+
+    fs.mkdirSync(targetRoot, { recursive: true });
+    const dirBytes = getDirectoryTotalBytes(targetRoot);
+    const prevFileSize = fs.existsSync(targetFile) ? fs.statSync(targetFile).size : 0;
+    const resetFile = offsetRaw === 0 && (req.query.reset === '1' || req.query.reset === 'true' || !fs.existsSync(targetFile));
+    const nextFileEnd = resetFile ? chunk.length : Math.max(prevFileSize, offsetRaw + chunk.length);
+    const projectedTotal = dirBytes - prevFileSize + nextFileEnd;
+    if (projectedTotal > MAX_DEPLOY_BYTES) {
+      res.status(413).json({ error: 'Umumiy hajm 3 GB (3072 MB) cheklovidan oshmasligi kerak.' });
+      return;
+    }
+
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    const fd = fs.openSync(targetFile, resetFile ? 'w' : fs.existsSync(targetFile) ? 'r+' : 'w');
+    try {
+      if (chunk.length > 0) {
+        fs.writeSync(fd, chunk, 0, chunk.length, resetFile ? 0 : offsetRaw);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const complete = req.query.complete === '1' || req.query.complete === 'true';
+    const collected = collectRelativeFiles(targetRoot);
+    if (collected.length > 200) {
+      res.status(400).json({ error: 'Maksimal 200 ta fayl ruxsat etiladi.' });
+      return;
+    }
+    const totalBytes = collected.reduce((s, item) => s + item.bytes, 0);
+    const filePaths = collected.map((item) => item.rel);
+
+    if (!complete) {
+      res.json({ ok: true, slug, path: relPath, writtenBytes: chunk.length, totalBytes });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const title = String(req.query.title || slug).trim().slice(0, 80) || slug;
+    const description = String(req.query.description || '').trim().slice(0, 200);
+
+    if (kind === 'site') {
+      const deployed: DeployedSite = {
+        id: crypto.randomUUID(),
+        slug,
+        title,
+        description,
+        url: `/sites/${slug}/`,
+        filesCount: filePaths.length,
+        totalBytes,
+        deployedBy: actor,
+        deployedAt: now,
+        files: filePaths,
+      };
+      const idx = state.sites.findIndex((s) => s.slug === slug);
+      if (idx >= 0) state.sites[idx] = deployed;
+      else state.sites.unshift(deployed);
+
+      enqueueRelayJob({
+        type: 'deploy',
+        slug,
+        title,
+        description,
+        filesCount: filePaths.length,
+        files: [],
+        filePaths,
+        diskBacked: true,
+      });
+      addAudit(actor, 'Katta statik sayt yuklandi (3 GB gacha)', `/sites/${slug}/`);
+      res.status(201).json({ ok: true, site: deployed, totalBytes });
+      return;
+    }
+
+    const existing = (state.apps ?? []).find((a) => a.slug === slug);
+    const runtimeRaw = String(req.query.runtime || existing?.runtime || 'python-bot').trim();
+    if (!validateAppRuntime(runtimeRaw)) {
+      res.status(400).json({ error: 'Noto‘g‘ri runtime.' });
+      return;
+    }
+    const entry = String(req.query.entry || existing?.entry || filePaths[0] || '').trim().replace(/\\/g, '/');
+    const isWeb = runtimeRaw.endsWith('web');
+    const autoStart = req.query.autoStart !== '0' && req.query.autoStart !== 'false' && (existing?.autoStart ?? true);
+    const failoverEnabled = req.query.failoverEnabled !== '0' && req.query.failoverEnabled !== 'false' && (existing?.failoverEnabled ?? true);
+
+    const storedApp: StoredManagedApp = {
+      id: existing?.id || crypto.randomUUID(),
+      slug,
+      title,
+      description,
+      runtime: runtimeRaw,
+      entry,
+      port: existing?.port ?? null,
+      url: isWeb ? `/apps/${slug}/` : null,
+      filesCount: filePaths.length,
+      totalBytes,
+      files: filePaths,
+      envKeys: existing?.envKeys ?? [],
+      env: existing?.env ?? {},
+      autoStart,
+      failoverEnabled,
+      activeHost: existing?.activeHost ?? null,
+      manuallyStopped: !autoStart,
+      status: 'queued',
+      lastError: null,
+      deployedBy: actor,
+      deployedAt: existing?.deployedAt ?? now,
+      updatedAt: now,
+      logs: existing?.logs ?? [],
+      restarts: existing?.restarts ?? 0,
+    };
+    if (!Array.isArray(state.apps)) state.apps = [];
+    const appIdx = state.apps.findIndex((a) => a.slug === slug);
+    if (appIdx >= 0) state.apps[appIdx] = storedApp;
+    else state.apps.unshift(storedApp);
+
+    enqueueRelayJob({
+      type: 'app-deploy',
+      slug,
+      title,
+      description,
+      runtime: runtimeRaw,
+      entry,
+      autoStart,
+      env: storedApp.env,
+      filesCount: filePaths.length,
+      files: [],
+      filePaths,
+      diskBacked: true,
+    });
+    if (!isPcAgentOnline() && autoStart && failoverEnabled) {
+      cloudFailoverCooldown.delete(slug);
+      await startCloudAppProcess(slug, true);
+    } else {
+      persistState();
+    }
+    addAudit(actor, 'Katta backend / bot yuklandi (3 GB gacha)', slug);
+    res.status(201).json({ ok: true, app: toPublicApp(storedApp), totalBytes });
   });
 
   app.delete('/api/apps/:slug', (req, res) => {
@@ -2038,26 +2248,49 @@ async function start() {
         if (!hasPendingJob) {
           const appDir = resolveSafeChildPath(APPS_DIR, app.slug);
           if (appDir && fs.existsSync(appDir)) {
-            const syncFiles: Array<{ path: string; content: string }> = [];
+            const syncPaths: string[] = [];
+            let syncBytes = 0;
             for (const rel of app.files) {
               const t = resolveSafeChildPath(appDir, rel);
               if (t && fs.existsSync(t)) {
-                syncFiles.push({ path: rel, content: fs.readFileSync(t, 'utf8') });
+                syncPaths.push(rel);
+                syncBytes += fs.statSync(t).size;
               }
             }
-            if (syncFiles.length > 0) {
-              enqueueRelayJob({
-                type: 'app-deploy',
-                slug: app.slug,
-                title: app.title,
-                description: app.description,
-                runtime: app.runtime,
-                entry: app.entry,
-                autoStart: app.autoStart && !app.manuallyStopped,
-                env: app.env,
-                filesCount: syncFiles.length,
-                files: syncFiles,
-              });
+            if (syncPaths.length > 0) {
+              if (syncBytes <= 1024 * 1024) {
+                const syncFiles = syncPaths.map((rel) => {
+                  const t = resolveSafeChildPath(appDir, rel)!;
+                  return { path: rel, content: fs.readFileSync(t, 'utf8') };
+                });
+                enqueueRelayJob({
+                  type: 'app-deploy',
+                  slug: app.slug,
+                  title: app.title,
+                  description: app.description,
+                  runtime: app.runtime,
+                  entry: app.entry,
+                  autoStart: app.autoStart && !app.manuallyStopped,
+                  env: app.env,
+                  filesCount: syncFiles.length,
+                  files: syncFiles,
+                });
+              } else {
+                enqueueRelayJob({
+                  type: 'app-deploy',
+                  slug: app.slug,
+                  title: app.title,
+                  description: app.description,
+                  runtime: app.runtime,
+                  entry: app.entry,
+                  autoStart: app.autoStart && !app.manuallyStopped,
+                  env: app.env,
+                  filesCount: syncPaths.length,
+                  files: [],
+                  filePaths: syncPaths,
+                  diskBacked: true,
+                });
+              }
             }
           }
         }
@@ -2081,6 +2314,35 @@ async function start() {
     addAudit(actor, 'PC agent oflayn bo‘ldi — Render failover tekshirilmoqda', state.relayAgent?.hostname || 'pc-server');
     reconcileCloudFailover().catch(() => undefined);
     res.json({ ok: true });
+  });
+
+  app.get('/api/relay/blob', (req, res) => {
+    const actor = getRelayActor(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Yaroqli Bearer token talab qilinadi.' });
+      return;
+    }
+    const kind = String(req.query.kind || '').trim().toLowerCase();
+    const slug = String(req.query.slug || '').trim().toLowerCase();
+    const relPath = String(req.query.path || '').trim().replace(/\\/g, '/');
+    if ((kind !== 'site' && kind !== 'app') || !validateSlug(slug)) {
+      res.status(400).json({ error: 'Noto‘g‘ri so‘rov parametrlari.' });
+      return;
+    }
+    const pathValid = kind === 'site' ? validateRelativeAssetPath(relPath) : validateRelativeAppPath(relPath);
+    if (!pathValid) {
+      res.status(400).json({ error: 'Ruxsat etilmagan fayl yo‘li.' });
+      return;
+    }
+    const baseDir = kind === 'site' ? SITES_DIR : APPS_DIR;
+    const root = resolveSafeChildPath(baseDir, slug);
+    const target = root ? resolveSafeChildPath(root, relPath) : null;
+    if (!target || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      res.status(404).json({ error: 'Fayl topilmadi.' });
+      return;
+    }
+    res.type('application/octet-stream');
+    fs.createReadStream(target).pipe(res);
   });
 
   app.get('/api/relay/pull', (req, res) => {
@@ -2115,6 +2377,8 @@ async function start() {
         title: j.title,
         description: j.description,
         files: j.files,
+        filePaths: j.filePaths ?? [],
+        diskBacked: Boolean(j.diskBacked),
         runtime: j.runtime,
         entry: j.entry,
         env: j.env,

@@ -17,7 +17,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { apiRequest } from './api';
+import { apiRequest, uploadFilesChunked } from './api';
 import {
   formatBytes,
   generateAiAppDeployPrompt,
@@ -313,6 +313,7 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
   const [aiToken, setAiToken] = useState('');
   const [creatingToken, setCreatingToken] = useState(false);
   const [promptMode, setPromptMode] = useState<'runtime' | 'universal'>('universal');
+  const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number; file: string } | null>(null);
 
   const fetchApps = useCallback(async () => {
     try {
@@ -405,6 +406,43 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
       setError((err as Error).message);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleLargeAppFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const cleanSlug = sanitizeSlug(slug);
+    if (!cleanSlug || cleanSlug.length < 2) {
+      setError('Avval kamida 2 belgili slug kiriting.');
+      return;
+    }
+    setSubmitting(true);
+    setError('');
+    const selected = Array.from(fileList);
+    const total = selected.reduce((s, f) => s + f.size, 0);
+    setUploadProgress({ done: 0, total, file: selected[0].name });
+    try {
+      await uploadFilesChunked({
+        token,
+        kind: 'app',
+        slug: cleanSlug,
+        files: selected,
+        title: title.trim() || cleanSlug,
+        description: description.trim(),
+        runtime,
+        entry: entry.trim() || selected[0].name,
+        autoStart,
+        failoverEnabled,
+        onProgress: (done, tot, fileName) => setUploadProgress({ done, total: tot, file: fileName }),
+      });
+      setSelectedLogsSlug(cleanSlug);
+      onNotify(`Fayllar (${formatBytes(total)}) 3 GB oqimli yuklash orqali joylandi.`);
+      await fetchApps();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSubmitting(false);
+      setUploadProgress(null);
     }
   };
 
@@ -880,6 +918,47 @@ export function AppsView({ token, onNotify }: AppsViewProps) {
               spellCheck={false}
               className="w-full p-3.5 text-xs font-mono leading-relaxed rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950 text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
             />
+          )}
+        </div>
+
+        {/* Large binary/project upload up to 3 GB */}
+        <div className="space-y-2 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-3 bg-slate-50/70 dark:bg-slate-950/50">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-slate-600 dark:text-slate-300">
+              Katta loyiha, model, ma’lumotlar bazasi yoki media fayllarni yuklash (<strong>3 GB gacha</strong>):
+            </span>
+            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+              <Upload className="w-3.5 h-3.5" />
+              <span>Fayllarni yuklash (3 GB)</span>
+              <input
+                type="file"
+                multiple
+                disabled={submitting}
+                onChange={(e) => {
+                  handleLargeAppFiles(e.target.files);
+                  e.target.value = '';
+                }}
+                className="sr-only"
+              />
+            </label>
+          </div>
+          {uploadProgress && (
+            <div className="space-y-1">
+              <div className="flex justify-between text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                <span className="truncate max-w-[65%]">{uploadProgress.file}</span>
+                <span>
+                  {formatBytes(uploadProgress.done)} / {formatBytes(uploadProgress.total)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-teal-600 transition-all"
+                  style={{
+                    width: `${uploadProgress.total > 0 ? Math.min(100, Math.round((uploadProgress.done / uploadProgress.total) * 100)) : 100}%`,
+                  }}
+                />
+              </div>
+            </div>
           )}
         </div>
 
