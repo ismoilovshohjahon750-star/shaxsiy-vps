@@ -29,6 +29,15 @@ export async function apiRequest<T>(
     throw err;
   }
 
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    const err = new Error(
+      'Server JSON o‘rniga HTML qaytardi. Bu bo‘lim yangilangan server yoki asosiy Render panelida ishlaydi.',
+    ) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
+  }
+
   return (await response.json()) as T;
 }
 

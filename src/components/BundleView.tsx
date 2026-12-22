@@ -92,8 +92,10 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
   }, [loadBundleFiles, activeDomain]);
 
   useEffect(() => {
-    loadAndroidBundleFiles();
-  }, [loadAndroidBundleFiles]);
+    if (platform === 'android' && androidFiles.length === 0) {
+      loadAndroidBundleFiles();
+    }
+  }, [platform, androidFiles.length, loadAndroidBundleFiles]);
 
   useEffect(() => {
     loadPublicInfo();
@@ -131,7 +133,23 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
       const response = await fetch(endpoint, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!response.ok) throw new Error(`${filename} faylini yuklab olib bo‘lmadi.`);
+      if (!response.ok) {
+        let msg = `${filename} faylini yuklab olib bo‘lmadi.`;
+        try {
+          const ct = (response.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('application/json')) {
+            const data = (await response.json()) as { error?: string };
+            if (data?.error) msg = data.error;
+          }
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const ct = (response.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html')) {
+        throw new Error(`${filename} ni yuklab olish uchun asosiy Render panelini oching.`);
+      }
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -197,7 +215,10 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
               type="button"
               role="tab"
               aria-selected={platform === 'pc'}
-              onClick={() => setPlatform('pc')}
+              onClick={() => {
+                setError('');
+                setPlatform('pc');
+              }}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                 platform === 'pc'
                   ? 'bg-teal-700 text-white'
@@ -211,7 +232,10 @@ export function BundleView({ token, onNotify }: BundleViewProps) {
               type="button"
               role="tab"
               aria-selected={platform === 'android'}
-              onClick={() => setPlatform('android')}
+              onClick={() => {
+                setError('');
+                setPlatform('android');
+              }}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                 platform === 'android'
                   ? 'bg-teal-700 text-white'

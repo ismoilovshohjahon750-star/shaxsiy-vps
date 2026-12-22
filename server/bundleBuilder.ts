@@ -1734,6 +1734,13 @@ process.on('SIGTERM', () => { gracefulShutdown(); });
 process.on('SIGINT', () => { gracefulShutdown(); });
 process.on('exit', cleanupAllApps);
 
+// Never return SPA HTML for unknown API routes
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({
+    error: 'Bu API bo‘limi mahalliy PC ilovasida mavjud emas. Yangi .exe ZIP yoki Android .apk ni asosiy Render panelidan yuklab oling.',
+  });
+});
+
 // Serve THIS exact NodeDesk React dashboard
 app.use(express.static(PUBLIC_DIR));
 app.get('*', (_req, res) => {
